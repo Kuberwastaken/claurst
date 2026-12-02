@@ -53,6 +53,52 @@ pub fn peek_inbox(recipient: &str) -> Vec<AgentMessage> {
     INBOX.get(recipient).map(|v| v.clone()).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// Resume loop guard
+// ---------------------------------------------------------------------------
+
+/// How many times SendMessage may resume one finished agent within
+/// [`MODEL_RESUME_WINDOW`]. Two agents that keep answering each other would
+/// otherwise resume each other forever (there is no turn limit). Messages
+/// the human types in the agent's view do not go through SendMessage and
+/// are never limited.
+pub const MODEL_RESUME_LIMIT: usize = 5;
+
+/// The window for [`MODEL_RESUME_LIMIT`].
+pub const MODEL_RESUME_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Per agent id: when SendMessage resumed it (within the window).
+static MODEL_RESUMES: Lazy<DashMap<String, std::collections::VecDeque<std::time::Instant>>> =
+    Lazy::new(DashMap::new);
+
+/// Refuse a resume of `entry` by a model message when it was resumed that
+/// way [`MODEL_RESUME_LIMIT`] times within [`MODEL_RESUME_WINDOW`].
+fn check_model_resume(entry: &AgentEntry, now: std::time::Instant) -> Result<(), String> {
+    let mut resumes = MODEL_RESUMES.entry(entry.id.clone()).or_default();
+    while resumes
+        .front()
+        .is_some_and(|at| now.duration_since(*at) > MODEL_RESUME_WINDOW)
+    {
+        resumes.pop_front();
+    }
+    if resumes.len() >= MODEL_RESUME_LIMIT {
+        return Err(format!(
+            "{} (id {}) has finished and was already resumed by agent messages {} times in the last \
+             {} minutes; it is not resumed again (this guards against agents resuming each other \
+             forever). The user can still message it from its view.",
+            entry.name,
+            entry.id,
+            resumes.len(),
+            MODEL_RESUME_WINDOW.as_secs() / 60
+        ));
+    }
+    Ok(())
+}
+
+fn note_model_resume(id: &str, now: std::time::Instant) {
+    MODEL_RESUMES.entry(id.to_string()).or_default().push_back(now);
+}
+
 fn record(msg: AgentMessage) {
     let mut queue = INBOX.entry(msg.to.clone()).or_default();
     queue.push(msg);
@@ -231,7 +277,19 @@ impl Tool for SendMessageTool {
             let messenger = registry.messenger(&entry.id).ok_or_else(|| {
                 format!("{} (id {}) cannot receive messages (no live session).", entry.name, entry.id)
             })?;
+            // A finished agent would be resumed: bounded per window.
+            let resumes = registry
+                .get_known(&entry.id)
+                .map(|e| e.status.is_terminal())
+                .unwrap_or(false);
+            let at = std::time::Instant::now();
+            if resumes {
+                check_model_resume(entry, at)?;
+            }
             let outcome = messenger.send_message(&body)?;
+            if resumes && outcome.contains("was resumed") {
+                note_model_resume(&entry.id, at);
+            }
             record(AgentMessage {
                 from: from.clone(),
                 to: entry.id.clone(),
@@ -374,6 +432,40 @@ mod tests {
         assert_eq!(kept.first().unwrap().content, "m7", "oldest dropped first");
         assert_eq!(drain_inbox("bounded-recipient").len(), INBOX_LIMIT);
         assert!(peek_inbox("bounded-recipient").is_empty());
+    }
+
+    /// Fix round 1 (review finding 11): SendMessage resumes one finished
+    /// agent at most MODEL_RESUME_LIMIT times per window, with a clear error.
+    #[tokio::test]
+    async fn model_messages_resume_a_finished_agent_a_bounded_number_of_times() {
+        struct Resumer(parking_lot::Mutex<usize>);
+        impl AgentMessenger for Resumer {
+            fn send_message(&self, _text: &str) -> Result<String, String> {
+                *self.0.lock() += 1;
+                Ok("loop target had finished; it was resumed with its full history and the message.".into())
+            }
+        }
+        let registry = global_agent_registry();
+        registry.register(AgentSpec::new("sm-loop", "sm loop target", AgentKind::Background), CostTracker::new());
+        registry.finish("sm-loop", AgentStatus::Done, None);
+        let resumer = Arc::new(Resumer(parking_lot::Mutex::new(0)));
+        registry.set_messenger("sm-loop", resumer.clone());
+        for i in 0..MODEL_RESUME_LIMIT {
+            let r = SendMessageTool
+                .execute(json!({"to": "sm-loop", "message": format!("thanks {i}")}), &ctx())
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+        }
+        let refused = SendMessageTool
+            .execute(json!({"to": "sm-loop", "message": "thanks again"}), &ctx())
+            .await;
+        assert!(refused.is_error);
+        assert!(refused.content.contains("already resumed by agent messages 5 times"), "{}", refused.content);
+        assert_eq!(*resumer.0.lock(), MODEL_RESUME_LIMIT, "the refused message was not delivered");
+        // The window: older resumes stop counting.
+        let entry = registry.get("sm-loop").unwrap();
+        let later = std::time::Instant::now() + MODEL_RESUME_WINDOW + std::time::Duration::from_secs(1);
+        assert!(check_model_resume(&entry, later).is_ok());
     }
 
     #[test]
