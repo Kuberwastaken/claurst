@@ -521,7 +521,11 @@ use crate::session_browser::SessionBrowserMode;
     fn turns_off_is_unlimited_and_finite_caps_are_unchanged() {
         let mut app = make_app();
         assert!(app.intercept_slash_command_with_args("turns", ""));
-        assert!(app.status_message.as_deref().unwrap_or_default().contains("unlimited"));
+        assert_eq!(app.status_message.as_deref(), Some("Max turns: unlimited (built-in default)."));
+        // Review finding 8: the cap in force and its source.
+        app.turn_cap_base = (50, "--max-turns".to_string());
+        assert!(app.intercept_slash_command_with_args("turns", ""));
+        assert_eq!(app.status_message.as_deref(), Some("Max turns: 50 (--max-turns)."));
         assert!(app.intercept_slash_command_with_args("turns", "off"));
         assert_eq!(app.max_turns_override, Some(u32::MAX));
         assert_eq!(
@@ -529,7 +533,10 @@ use crate::session_browser::SessionBrowserMode;
             Some("Max turns off: unlimited for this session.")
         );
         assert!(app.intercept_slash_command_with_args("turns", ""));
-        assert_eq!(app.status_message.as_deref(), Some("Max turns: unlimited for this session."));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Max turns: unlimited for this session (session override; otherwise 50 from --max-turns).")
+        );
         assert!(app.intercept_slash_command_with_args("turns", "25"));
         assert_eq!(app.max_turns_override, Some(25));
         assert_eq!(app.status_message.as_deref(), Some("Max turns set to 25 for this session."));

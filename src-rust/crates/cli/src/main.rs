@@ -2026,6 +2026,22 @@ async fn session_skill_listings(
     }
 }
 
+/// The turn cap in force without a `/turns` override, as the loop resolves
+/// it (agent definition, else the configured cap), and where it comes from.
+fn turn_cap_base(config: &claurst_query::QueryConfig) -> (u32, String) {
+    if let Some(turns) = config.agent_definition.as_ref().and_then(|a| a.max_turns) {
+        let agent = config.agent_name.as_deref().unwrap_or("definition");
+        return (turns, format!("agent '{agent}'"));
+    }
+    // The configured cap is --max-turns (its default is the built-in one).
+    let source = if config.max_turns == claurst_core::constants::MAX_TURNS_DEFAULT {
+        "built-in default"
+    } else {
+        "--max-turns"
+    };
+    (config.max_turns, source.to_string())
+}
+
 async fn run_interactive(
     config: Config,
     mut settings: claurst_core::config::Settings,
@@ -2179,6 +2195,7 @@ async fn run_interactive(
     // state that would otherwise outlive a signalled exit and garble the shell.
     claurst_tui::spawn_signal_restore_watchers();
     let mut app = App::new(live_config.clone(), cost_tracker.clone());
+    app.turn_cap_base = turn_cap_base(&base_query_config);
     app.command_queue = Some(command_queue.clone());
     app.switch_session_input(&session.id, &session.id, command_queue.pending_user_messages());
     app.current_session_id = Some(session.id.clone());
@@ -3663,6 +3680,7 @@ async fn run_interactive(
                             base_query_config.agent_name = None;
                             base_query_config.agent_definition = None;
                         }
+                        app.turn_cap_base = turn_cap_base(&base_query_config);
                         tools_arc = tools_for_session(tool_ctx.mcp_manager.clone(), &base_query_config);
                     }
                     // Apply a confirmed /rewind. The model history is never

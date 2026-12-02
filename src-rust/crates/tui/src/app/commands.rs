@@ -224,17 +224,17 @@ impl App {
         if cmd == "turns" {
             let args = args.trim();
             if args.is_empty() {
+                // The cap actually in force, and where it comes from.
+                let (base, source) = &self.turn_cap_base;
+                let base = claurst_core::constants::format_turn_cap(*base);
                 let msg = match self.max_turns_override {
-                    Some(TURNS_OFF_CEILING) => {
-                        "Max turns: unlimited for this session.".to_string()
-                    }
-                    Some(n) => format!("Max turns: {} (session override).", n),
-                    None => format!(
-                        "Max turns: using config/agent default (built-in default: {}).",
-                        claurst_core::constants::format_turn_cap(
-                            claurst_core::constants::MAX_TURNS_DEFAULT
-                        )
+                    Some(TURNS_OFF_CEILING) => format!(
+                        "Max turns: unlimited for this session (session override; otherwise {base} from {source})."
                     ),
+                    Some(n) => format!(
+                        "Max turns: {n} (session override; otherwise {base} from {source})."
+                    ),
+                    None => format!("Max turns: {base} ({source})."),
                 };
                 self.status_message = Some(msg);
             } else if matches!(args, "off" | "disable" | "unlimited" | "none") {

@@ -183,6 +183,10 @@ pub struct App {
     /// config/agent default; `/turns off` stores `u32::MAX`, which means no
     /// limit. Not persisted — it lives and dies with this session.
     pub max_turns_override: Option<u32>,
+    /// The turn cap in force without a `/turns` override, and where it comes
+    /// from ("built-in default", "--max-turns", "agent 'plan'"); set by the
+    /// interactive loop, shown by `/turns`.
+    pub turn_cap_base: (u32, String),
     /// Current agent mode name: "build", "plan".
     pub agent_mode: Option<String>,
     /// Accent color derived from the current agent mode.
@@ -742,6 +746,10 @@ impl App {
             effort_level: EffortLevel::Medium,
             fast_mode: false,
             max_turns_override: None,
+            turn_cap_base: (
+                claurst_core::constants::MAX_TURNS_DEFAULT,
+                "built-in default".to_string(),
+            ),
             agent_mode: None,
             agent_mode_changed: false,
             accent_color: ACCENT_BUILD,
