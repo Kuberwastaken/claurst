@@ -86,8 +86,12 @@ pub struct AgentsPanelState {
     events: broadcast::Receiver<AgentRegistryEvent>,
     /// The panel owns the keyboard (Up/Down/Enter/x/Esc).
     pub focused: bool,
-    /// Selected row in tree order.
-    pub selected: usize,
+    /// The selected agent. Selection follows the agent, not the row: when
+    /// rows above it are pruned or inserted the highlight stays on it.
+    selected_id: Option<String>,
+    /// Row index of the selection when last resolved; used to land on a
+    /// neighbour when the selected agent leaves.
+    last_index: usize,
     tasks_hint_until: Option<DateTime<Utc>>,
     /// Where the panel was drawn last frame (zero height when empty).
     pub last_area: Cell<Rect>,
@@ -106,7 +110,8 @@ impl AgentsPanelState {
             registry,
             events,
             focused: false,
-            selected: 0,
+            selected_id: None,
+            last_index: 0,
             tasks_hint_until: None,
             last_area: Cell::new(Rect::default()),
         }
@@ -142,11 +147,13 @@ impl AgentsPanelState {
         {
             self.tasks_hint_until = None;
         }
-        let total = self.registry.tree(now).len();
-        if total == 0 {
+        let rows = self.registry.tree(now);
+        if rows.is_empty() {
             self.blur();
-        } else if self.selected >= total {
-            self.selected = total - 1;
+        } else if let Some(index) = self.selected_index(&rows) {
+            // Re-anchor: the same agent at its new row, or the neighbour
+            // now at the old row when that agent has left.
+            self.select_index(&rows, index);
         }
     }
 
@@ -155,22 +162,52 @@ impl AgentsPanelState {
         self.tasks_hint_until.is_some_and(|until| now < until)
     }
 
-    pub fn focus(&mut self) {
+    /// Focus the panel on its first row.
+    pub fn focus(&mut self, rows: &[AgentTreeRow]) {
         self.focused = true;
-        self.selected = 0;
+        self.select_index(rows, 0);
     }
 
     pub fn blur(&mut self) {
         self.focused = false;
-        self.selected = 0;
+        self.selected_id = None;
+        self.last_index = 0;
+    }
+
+    /// Id of the selected agent while focused.
+    pub fn selected_id(&self) -> Option<&str> {
+        if self.focused {
+            self.selected_id.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Row of the selected agent in `rows` while focused. When that agent
+    /// is no longer listed, the row now at its last position (clamped).
+    pub fn selected_index(&self, rows: &[AgentTreeRow]) -> Option<usize> {
+        if !self.focused || rows.is_empty() {
+            return None;
+        }
+        self.selected_id
+            .as_deref()
+            .and_then(|id| rows.iter().position(|row| row.entry.id == id))
+            .or(Some(self.last_index.min(rows.len() - 1)))
+    }
+
+    /// Select the agent at `index` in `rows` (no-op when out of range).
+    pub fn select_index(&mut self, rows: &[AgentTreeRow], index: usize) {
+        if let Some(row) = rows.get(index) {
+            self.selected_id = Some(row.entry.id.clone());
+            self.last_index = index;
+        }
     }
 
     /// The selected row while focused.
     pub fn selected_row(&self, now: DateTime<Utc>) -> Option<AgentTreeRow> {
-        if !self.focused {
-            return None;
-        }
-        self.rows(now).into_iter().nth(self.selected)
+        let rows = self.rows(now);
+        let index = self.selected_index(&rows)?;
+        rows.into_iter().nth(index)
     }
 }
 
@@ -302,7 +339,7 @@ pub fn render_agents_panel(
     if rows.is_empty() || area.height == 0 {
         return;
     }
-    let selected = state.focused.then_some(state.selected);
+    let selected = state.selected_index(rows);
     let start = window_start(rows.len(), selected);
     let shown = rows.len().min(MAX_VISIBLE_ROWS);
     let mut lines: Vec<Line> = rows[start..start + shown]
@@ -366,7 +403,8 @@ impl App {
                 && !self.any_modal_open()
                 && !self.agents_panel.rows(now).is_empty();
             if opens {
-                self.agents_panel.focus();
+                let rows = self.agents_panel.rows(now);
+                self.agents_panel.focus(&rows);
             }
             return opens;
         }
@@ -378,22 +416,22 @@ impl App {
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return false;
         }
-        let total = self.agents_panel.rows(now).len();
-        if total == 0 {
+        let rows = self.agents_panel.rows(now);
+        let Some(current) = self.agents_panel.selected_index(&rows) else {
             self.agents_panel.blur();
             return false;
-        }
+        };
         match key.code {
             KeyCode::Up => {
-                if self.agents_panel.selected == 0 {
+                if current == 0 {
                     self.agents_panel.blur();
                 } else {
-                    self.agents_panel.selected -= 1;
+                    self.agents_panel.select_index(&rows, current - 1);
                 }
                 true
             }
             KeyCode::Down => {
-                self.agents_panel.selected = (self.agents_panel.selected + 1).min(total - 1);
+                self.agents_panel.select_index(&rows, (current + 1).min(rows.len() - 1));
                 true
             }
             KeyCode::Esc => {
@@ -549,8 +587,9 @@ mod tests {
         assert!(lines[7].contains("agent 07"));
         assert_eq!(lines[8], "   +3 more");
 
-        state.focused = true;
-        state.selected = 10;
+        let rows = state.rows(now);
+        state.focus(&rows);
+        state.select_index(&rows, 10);
         let lines = render_rows(&state, now, 80);
         assert!(lines[0].contains("agent 03"), "window scrolled: {lines:?}");
         assert!(lines[7].contains("agent 10"));
@@ -635,14 +674,14 @@ mod tests {
 
         app.handle_key_event(key(KeyCode::Down));
         assert!(app.agents_panel.focused, "Down from an empty prompt focuses");
-        assert_eq!(app.agents_panel.selected, 0);
+        assert_eq!(app.agents_panel.selected_id(), Some("a"));
         app.handle_key_event(key(KeyCode::Down));
-        assert_eq!(app.agents_panel.selected, 1);
+        assert_eq!(app.agents_panel.selected_id(), Some("b"));
         app.handle_key_event(key(KeyCode::Down));
-        assert_eq!(app.agents_panel.selected, 1, "clamped at the last row");
+        assert_eq!(app.agents_panel.selected_id(), Some("b"), "clamped at the last row");
         assert_eq!(app.agents_panel.selected_row(now).unwrap().entry.id, "b");
         app.handle_key_event(key(KeyCode::Up));
-        assert_eq!(app.agents_panel.selected, 0);
+        assert_eq!(app.agents_panel.selected_id(), Some("a"));
         app.handle_key_event(key(KeyCode::Up));
         assert!(!app.agents_panel.focused, "Up on the first row returns to the prompt");
 
@@ -665,6 +704,69 @@ mod tests {
         // Non-empty prompt: Down is the prompt's again.
         app.handle_key_event(key(KeyCode::Down));
         assert!(!app.agents_panel.focused);
+    }
+
+    /// Rows A (finished), B, C with C selected; returns the state.
+    fn abc_with_c_selected(r: &Arc<AgentRegistry>) -> AgentsPanelState {
+        add(r, "a", AgentKind::Background, None, t0());
+        add(r, "b", AgentKind::Background, None, t0() + Duration::seconds(1));
+        add(r, "c", AgentKind::Background, None, t0() + Duration::seconds(2));
+        r.finish_at("a", AgentStatus::Done, None, t0() + Duration::seconds(3));
+        let mut state = AgentsPanelState::with_registry(r.clone());
+        let rows = state.rows(t0() + Duration::seconds(4));
+        state.focus(&rows);
+        state.select_index(&rows, 2);
+        assert_eq!(state.selected_id(), Some("c"));
+        state
+    }
+
+    #[test]
+    fn selection_follows_the_agent_when_a_row_above_is_pruned() {
+        let r = registry();
+        let mut state = abc_with_c_selected(&r);
+        let later = t0() + Duration::seconds(40);
+        state.tick(later);
+        assert!(r.get("a").is_none(), "A pruned");
+        assert_eq!(state.selected_index(&state.rows(later)), Some(1));
+        assert_eq!(state.selected_row(later).unwrap().entry.id, "c", "still C, not B");
+    }
+
+    #[test]
+    fn selection_follows_the_agent_when_a_child_is_inserted_above() {
+        let r = registry();
+        let mut state = abc_with_c_selected(&r);
+        // B starts a child: tree order is now A, B, B1, C.
+        add(&r, "b1", AgentKind::Sync, Some("b"), t0() + Duration::seconds(5));
+        let now = t0() + Duration::seconds(6);
+        state.tick(now);
+        assert_eq!(state.selected_index(&state.rows(now)), Some(3));
+        assert_eq!(state.selected_row(now).unwrap().entry.id, "c");
+        // Rendering highlights C's row (the 4th line).
+        let lines = render_rows(&state, now, 80);
+        assert!(lines[3].contains("agent c"));
+    }
+
+    #[test]
+    fn selection_moves_to_a_neighbour_when_the_selected_agent_leaves() {
+        let r = registry();
+        let mut state = abc_with_c_selected(&r);
+        // Select B, then B finishes and is pruned: land on the agent now
+        // at B's row (C), never on nothing.
+        let rows = state.rows(t0() + Duration::seconds(4));
+        state.select_index(&rows, 1);
+        assert_eq!(state.selected_id(), Some("b"));
+        r.finish_at("b", AgentStatus::Done, None, t0() + Duration::seconds(5));
+        let later = t0() + Duration::seconds(36);
+        state.tick(later);
+        assert!(r.get("b").is_none());
+        assert_eq!(state.selected_row(later).unwrap().entry.id, "c");
+        assert_eq!(state.selected_id(), Some("c"), "re-anchored on the neighbour");
+        // The last row leaving clamps to the new last row.
+        r.finish_at("c", AgentStatus::Done, None, t0() + Duration::seconds(37));
+        add(&r, "d", AgentKind::Background, None, t0() + Duration::seconds(38));
+        let end = t0() + Duration::seconds(70);
+        state.tick(end);
+        assert_eq!(state.selected_id(), Some("d"));
     }
 
     #[test]
