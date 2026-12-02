@@ -133,6 +133,21 @@ pub struct TasksOverlay {
     pub scroll_offset: u16,
     /// Timestamp of last refresh to debounce reloads.
     pub last_refresh: Option<std::time::Instant>,
+    /// A message shown inside the list (e.g. why a task cannot start), with
+    /// when it was set; it fades after [`OVERLAY_MESSAGE_SECS`]. Toasts are
+    /// not drawn while a dialog is open, so the list shows its own.
+    pub message: Option<(String, std::time::Instant)>,
+}
+
+/// How long a message stays inside the task list or the `/tasks` list.
+pub const OVERLAY_MESSAGE_SECS: u64 = 8;
+
+/// The message to draw now: set less than [`OVERLAY_MESSAGE_SECS`] ago.
+pub fn live_message(message: &Option<(String, std::time::Instant)>) -> Option<&str> {
+    message
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(OVERLAY_MESSAGE_SECS))
+        .map(|(text, _)| text.as_str())
 }
 
 impl TasksOverlay {
@@ -144,6 +159,7 @@ impl TasksOverlay {
             selected_idx: 0,
             scroll_offset: 0,
             last_refresh: None,
+            message: None,
         }
     }
 
@@ -160,6 +176,7 @@ impl TasksOverlay {
 
     /// Close the overlay.
     pub fn close(&mut self) {
+        self.message = None;
         self.visible = false;
         self.scroll_offset = 0;
         self.selected_idx = 0;
@@ -423,7 +440,7 @@ pub fn render_tasks_overlay(frame: &mut Frame, overlay: &TasksOverlay, area: Rec
         x: dialog_area.x + 1,
         y: dialog_area.y + 1,
         width: dialog_area.width.saturating_sub(2),
-        height: dialog_area.height.saturating_sub(3), // Leave room for hint
+        height: dialog_area.height.saturating_sub(4), // Leave room for message and hint
     };
 
     // Build task lines
@@ -458,6 +475,23 @@ pub fn render_tasks_overlay(frame: &mut Frame, overlay: &TasksOverlay, area: Rec
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+
+    // Message line (above the hint), e.g. why a task cannot start.
+    if let Some(text) = live_message(&overlay.message) {
+        let message_area = Rect {
+            x: dialog_area.x + 1,
+            y: dialog_area.y + dialog_area.height.saturating_sub(3),
+            width: dialog_area.width.saturating_sub(2),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}", crate::agents_panel::one_line(text)),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))),
+            message_area,
+        );
+    }
 
     // Hint footer
     let hint_area = Rect {
@@ -585,6 +619,10 @@ mod tests {
         overlay.selected_idx = overlay.tasks.iter().position(|t| t.id == "ov-blocked").unwrap();
         let refused = overlay.cycle_and_persist_status().unwrap_err();
         assert!(refused.contains("blocked by 1 unfinished task"), "{refused}");
+        // The reason is shown inside the list (toasts are hidden under it).
+        overlay.message = Some((refused.clone(), std::time::Instant::now()));
+        let text = screen(&overlay);
+        assert!(text.contains("is blocked by 1 unfinished task"), "{text}");
         assert_eq!(store.get("ov-blocked").unwrap().status, TaskStatus::Pending);
         // Finish the blocker (pending -> in_progress -> completed), then the
         // blocked task can start.
@@ -599,5 +637,37 @@ mod tests {
         assert_eq!(overlay.cycle_and_persist_status().unwrap().unwrap().1, TaskStatus::InProgress);
         store.remove("ov-blocker");
         store.remove("ov-blocked");
+    }
+
+    /// Review finding 3: through the real keys, Enter on a blocked task in
+    /// Ctrl+T shows the reason inside the list (a toast would be hidden).
+    #[test]
+    fn the_refusal_is_visible_while_the_list_is_open() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        let store = &claurst_tools::TASK_STORE;
+        insert(store, "vis-blocker", "aaa vis blocker", TaskStatus::Pending);
+        insert(store, "vis-blocked", "aaa vis blocked", TaskStatus::Pending);
+        store.get_mut("vis-blocked").unwrap().blocked_by = vec!["vis-blocker".into()];
+        let mut app = crate::app::App::new(
+            claurst_core::config::Config::default(),
+            claurst_core::cost::CostTracker::new(),
+        );
+        let key = |code, modifiers| KeyEvent { code, modifiers, kind: KeyEventKind::Press, state: KeyEventState::NONE };
+        app.handle_key_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(app.tasks_overlay.visible);
+        let index = app.tasks_overlay.tasks.iter().position(|t| t.id == "vis-blocked").unwrap();
+        app.tasks_overlay.selected_idx = index;
+        app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.tasks_overlay.visible, "the list stays open");
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+            .collect();
+        assert!(text.contains("is blocked by 1 unfinished task"), "{text}");
+        assert_eq!(store.get("vis-blocked").unwrap().status, TaskStatus::Pending);
+        store.remove("vis-blocker");
+        store.remove("vis-blocked");
     }
 }

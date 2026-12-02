@@ -953,8 +953,9 @@ impl App {
                     }
                     Ok(None) => {}
                     // A blocked task cannot be started: say why.
+                    // Shown inside the list: toasts are hidden while it is open.
                     Err(reason) => {
-                        self.push_notification(NotificationKind::Warning, reason, Some(6));
+                        self.tasks_overlay.message = Some((reason, std::time::Instant::now()));
                     }
                 },
                 // Ctrl+T closes the list again.

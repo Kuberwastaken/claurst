@@ -13,7 +13,6 @@
 
 use crate::agents_panel::{one_line, row_line};
 use crate::app::App;
-use crate::notifications::NotificationKind;
 use crate::overlays::centered_rect;
 use chrono::{DateTime, Utc};
 use claurst_core::agent_registry::{AgentEntry, AgentRegistry, AgentTreeRow};
@@ -71,6 +70,9 @@ pub struct AgentTasksView {
     /// Row of the selection when last resolved (a neighbour is selected
     /// when that agent goes away).
     last_index: usize,
+    /// Feedback for the last key (x: "Stopping …", "Dismissed …"), drawn
+    /// inside the list: toasts are hidden while it is open.
+    pub message: Option<(String, std::time::Instant)>,
 }
 
 impl AgentTasksView {
@@ -78,10 +80,12 @@ impl AgentTasksView {
         self.visible = true;
         self.selected_id = None;
         self.last_index = 0;
+        self.message = None;
     }
 
     pub fn close(&mut self) {
         self.visible = false;
+        self.message = None;
     }
 
     /// The selected row's index in `rows`.
@@ -179,7 +183,7 @@ impl App {
                         registry.forget(&id);
                         format!("Dismissed {name}.")
                     };
-                    self.push_notification(NotificationKind::Info, message, Some(4));
+                    self.agent_tasks.message = Some((message, std::time::Instant::now()));
                 }
             }
             _ => {}
@@ -216,7 +220,7 @@ pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
         x: dialog.x + 1,
         y: dialog.y + 1,
         width: dialog.width.saturating_sub(2),
-        height: dialog.height.saturating_sub(3),
+        height: dialog.height.saturating_sub(4),
     };
     let dim = Style::default().fg(Color::DarkGray);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -244,6 +248,21 @@ pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
     }
     frame.render_widget(Paragraph::new(lines), inner);
 
+    if let Some(text) = crate::tasks_overlay::live_message(&app.agent_tasks.message) {
+        let message_area = Rect {
+            x: dialog.x + 1,
+            y: dialog.y + dialog.height.saturating_sub(3),
+            width: dialog.width.saturating_sub(2),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}", one_line(text)),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ))),
+            message_area,
+        );
+    }
     let hint_area = Rect {
         x: dialog.x + 1,
         y: dialog.y + dialog.height.saturating_sub(2),
@@ -344,9 +363,12 @@ mod tests {
         assert!(row("busy bee") < row("fresh finish") && row("fresh finish") < row("early bird"), "{text}");
         assert!(text.lines().nth(row("early bird")).unwrap().contains("left the panel"), "{text}");
 
-        // x on the running row stops it (its token), the row stays.
+        // x on the running row stops it (its token), the row stays; the
+        // feedback is drawn inside the list.
         app.handle_key_event(key(KeyCode::Char('x')));
         assert!(token.is_cancelled());
+        let text = screen(&app);
+        assert!(text.contains("Stopping busy bee."), "{text}");
         // Down twice to the old agent; Enter opens its transcript view.
         app.handle_key_event(key(KeyCode::Down));
         app.handle_key_event(key(KeyCode::Down));
