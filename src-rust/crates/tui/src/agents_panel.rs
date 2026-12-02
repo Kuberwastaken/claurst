@@ -272,6 +272,20 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
+/// First non-blank line of `text`, trimmed, with control characters
+/// (tabs, escapes, stray carriage returns) turned into spaces, so agent
+/// names and error texts cannot break a panel row.
+pub fn one_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    line.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -324,14 +338,14 @@ pub fn row_line(row: &AgentTreeRow, now: DateTime<Utc>, selected: bool) -> Line<
         Span::styled(glyph, Style::default().fg(glyph_color)),
         Span::raw(" "),
         Span::raw("  ".repeat(row.depth)),
-        Span::styled(truncate(&e.name, NAME_MAX_CHARS), name_style),
+        Span::styled(truncate(&one_line(&e.name), NAME_MAX_CHARS), name_style),
     ];
     if row.child_count > 0 {
         spans.push(Span::styled(format!(" (+{})", row.child_count), dim));
     }
     spans.push(Span::raw("  "));
     spans.push(Span::styled(
-        truncate(&activity_text(e), ACTIVITY_MAX_CHARS),
+        truncate(&one_line(&activity_text(e)), ACTIVITY_MAX_CHARS),
         activity_style,
     ));
     spans.push(Span::styled(
@@ -932,6 +946,28 @@ mod tests {
         assert_eq!(a.turns_completed, 3);
         assert_eq!(a.model_name.as_deref(), Some("anthropic/claude-sonnet-4-5"));
         assert!((a.cost_usd - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn multi_line_names_and_errors_render_on_one_row() {
+        let r = registry();
+        r.register_at(
+            AgentSpec::new("m", "\n  fix\tthe parser\nsecond line", AgentKind::Sync),
+            CostTracker::new(),
+            t0(),
+        );
+        r.finish_at(
+            "m",
+            AgentStatus::Failed("API error 400:\n{\"error\": {\"message\": \"bad\"}}\r".into()),
+            None,
+            t0() + Duration::seconds(2),
+        );
+        let state = AgentsPanelState::with_registry(r);
+        let lines = render_rows(&state, t0() + Duration::seconds(3), 100);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0], " ✗ fix the parser  failed: API error 400:  2s  0 tokens");
+        assert_eq!(one_line("\r\n\x1b[31mred"), " [31mred");
+        assert_eq!(one_line(""), "");
     }
 
     #[test]
