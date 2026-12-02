@@ -1,0 +1,857 @@
+//! Live registry of every sub-agent the session is running.
+//!
+//! One [`AgentEntry`] per agent, for synchronous sub-agents, background
+//! sub-agents and team members alike. The query layer registers an agent when
+//! it starts, feeds it progress (current activity, turns, token usage) while
+//! its loop runs and marks it finished when the loop returns. Finished entries
+//! stay visible for [`DEFAULT_RETENTION`] and are then pruned.
+//!
+//! Consumers (the TUI agent panel, the `/agents` menu) either read snapshots
+//! ([`AgentRegistry::visible`], [`AgentRegistry::tree`]) or subscribe to
+//! change notifications ([`AgentRegistry::subscribe`]).
+//!
+//! Extension points for later work live on [`AgentHandles`]: the cancel token
+//! (stop one agent), an input-queue handle (message one agent) and a
+//! transcript handle (open one agent's live conversation). The registry only
+//! stores and hands them out; the crates that own those types attach them.
+
+use crate::cost::CostTracker;
+use chrono::{DateTime, Duration, Utc};
+use parking_lot::RwLock;
+use std::any::Any;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+/// How long a finished agent stays visible before it is pruned.
+pub const DEFAULT_RETENTION: Duration = Duration::seconds(30);
+
+/// Capacity of the change-notification channel. A subscriber that falls
+/// further behind than this sees `RecvError::Lagged` and should re-read a
+/// snapshot.
+const EVENT_CAPACITY: usize = 1024;
+
+/// How an agent was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKind {
+    /// `Agent` tool call the parent waits on.
+    Sync,
+    /// `Agent` tool call with `run_in_background: true`.
+    Background,
+    /// Member of a `TeamCreate` team.
+    Team,
+}
+
+/// Lifecycle state of an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentStatus {
+    /// The agent's loop is running.
+    Running,
+    /// Between turns with queued input waiting to be delivered.
+    Waiting,
+    /// Finished normally.
+    Done,
+    /// Finished with an error (the reason is kept).
+    Failed(String),
+    /// Cancelled before it finished.
+    Stopped,
+}
+
+impl AgentStatus {
+    /// `true` once the agent has ended (done, failed or stopped).
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Done | Self::Failed(_) | Self::Stopped)
+    }
+
+    /// Short lowercase label: `running`, `waiting`, `done`, `failed`, `stopped`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+            Self::Failed(_) => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(reason) if !reason.is_empty() => write!(f, "failed: {reason}"),
+            other => f.write_str(other.label()),
+        }
+    }
+}
+
+/// What a running agent is doing right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentActivity {
+    /// Registered, first model request not answered yet.
+    Starting,
+    /// Waiting on the model (request in flight or thinking tokens streaming).
+    Thinking,
+    /// Streaming reply text.
+    Responding,
+    /// Running a tool.
+    Tool(String),
+    /// A model request failed and is being retried.
+    Retrying { attempt: u32, max_attempts: u32 },
+    /// Waiting for input (between turns).
+    WaitingForInput,
+    /// The loop has returned.
+    Finished,
+}
+
+impl std::fmt::Display for AgentActivity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Starting => f.write_str("starting"),
+            Self::Thinking => f.write_str("thinking"),
+            Self::Responding => f.write_str("responding"),
+            Self::Tool(name) => f.write_str(name),
+            Self::Retrying {
+                attempt,
+                max_attempts,
+            } => write!(f, "retrying {attempt}/{max_attempts}"),
+            Self::WaitingForInput => f.write_str("waiting for input"),
+            Self::Finished => f.write_str("finished"),
+        }
+    }
+}
+
+/// Token usage and cost of one agent, read live from its own cost tracker.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AgentUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl AgentUsage {
+    /// All tokens the agent consumed and produced.
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens + self.cache_creation_tokens + self.cache_read_tokens
+    }
+
+    fn from_tracker(tracker: &CostTracker) -> Self {
+        Self {
+            input_tokens: tracker.input_tokens(),
+            output_tokens: tracker.output_tokens(),
+            cache_creation_tokens: tracker.cache_creation_tokens(),
+            cache_read_tokens: tracker.cache_read_tokens(),
+            cost_usd: tracker.total_cost_usd(),
+        }
+    }
+}
+
+/// A type-erased shared handle stored on an entry (see [`AgentHandles`]).
+pub type AgentHandle = Arc<dyn Any + Send + Sync>;
+
+/// Live control handles for one agent. The registry stores them and hands
+/// them out; it never interprets the input-queue or transcript handles, so
+/// the crates that own those types (query, tui) can attach them without the
+/// core crate depending on them.
+#[derive(Clone, Default)]
+pub struct AgentHandles {
+    /// Cancels this agent's loop (and its children, by token parenting).
+    pub cancel_token: Option<CancellationToken>,
+    /// Queue that delivers user input to this agent's loop.
+    pub input_queue: Option<AgentHandle>,
+    /// Store of this agent's conversation for a live transcript view.
+    pub transcript: Option<AgentHandle>,
+}
+
+impl std::fmt::Debug for AgentHandles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHandles")
+            .field("cancel_token", &self.cancel_token.is_some())
+            .field("input_queue", &self.input_queue.is_some())
+            .field("transcript", &self.transcript.is_some())
+            .finish()
+    }
+}
+
+/// Everything needed to register a new agent.
+#[derive(Debug, Clone)]
+pub struct AgentSpec {
+    /// Unique id (the background task id / team member id when there is one).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    pub kind: AgentKind,
+    /// Id of the agent that started this one, if it was started by an agent.
+    pub parent_id: Option<String>,
+    /// Team the agent belongs to.
+    pub team_id: Option<String>,
+    /// Model the agent runs on (may be filled in later via `update`).
+    pub model: String,
+}
+
+impl AgentSpec {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, kind: AgentKind) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            parent_id: None,
+            team_id: None,
+            model: String::new(),
+        }
+    }
+
+    pub fn parent(mut self, parent_id: Option<String>) -> Self {
+        self.parent_id = parent_id;
+        self
+    }
+
+    pub fn team(mut self, team_id: impl Into<String>) -> Self {
+        self.team_id = Some(team_id.into());
+        self
+    }
+
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+}
+
+/// One agent's live state.
+#[derive(Debug, Clone)]
+pub struct AgentEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: AgentKind,
+    pub parent_id: Option<String>,
+    pub team_id: Option<String>,
+    pub model: String,
+    pub status: AgentStatus,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub activity: AgentActivity,
+    /// Model responses received so far.
+    pub turns: u32,
+    /// Tool calls started so far.
+    pub tool_calls: u32,
+    /// Last line of the agent's final result (set when it finishes).
+    pub result_preview: Option<String>,
+    /// The agent's own usage counter (fed by its loop, see
+    /// [`CostTracker::child_of`]).
+    pub cost_tracker: Arc<CostTracker>,
+    pub handles: AgentHandles,
+}
+
+impl AgentEntry {
+    /// Current token usage and cost.
+    pub fn usage(&self) -> AgentUsage {
+        AgentUsage::from_tracker(&self.cost_tracker)
+    }
+
+    /// Time the agent has run: until now while running, until it ended after.
+    pub fn elapsed(&self, now: DateTime<Utc>) -> Duration {
+        let end = self.ended_at.unwrap_or(now);
+        (end - self.started_at).max(Duration::zero())
+    }
+
+    /// `true` while the entry should be shown: running, or ended less than
+    /// `retention` ago.
+    pub fn is_visible(&self, now: DateTime<Utc>, retention: Duration) -> bool {
+        match self.ended_at {
+            Some(ended) if self.status.is_terminal() => now < ended + retention,
+            _ => true,
+        }
+    }
+}
+
+/// One row of [`AgentRegistry::tree`]: an entry with its nesting depth and
+/// how many direct children it has.
+#[derive(Debug, Clone)]
+pub struct AgentTreeRow {
+    pub entry: AgentEntry,
+    pub depth: usize,
+    pub child_count: usize,
+}
+
+/// Change notification sent to [`AgentRegistry::subscribe`] receivers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentRegistryEvent {
+    Registered { id: String },
+    Updated { id: String },
+    Finished { id: String, status: AgentStatus },
+    Removed { id: String, status: AgentStatus },
+}
+
+/// Thread-safe registry of live agents.
+pub struct AgentRegistry {
+    entries: RwLock<HashMap<String, AgentEntry>>,
+    events: broadcast::Sender<AgentRegistryEvent>,
+    retention: Duration,
+}
+
+impl AgentRegistry {
+    /// An empty registry with the given retention for finished agents.
+    pub fn new(retention: Duration) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            events,
+            retention,
+        }
+    }
+
+    /// Retention applied to finished agents.
+    pub fn retention(&self) -> Duration {
+        self.retention
+    }
+
+    /// Receive change notifications from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentRegistryEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, event: AgentRegistryEvent) {
+        // No receivers is fine: nobody is watching.
+        let _ = self.events.send(event);
+    }
+
+    /// Register a running agent whose usage feeds `cost_tracker`. Re-using an
+    /// id replaces the old entry. Expired entries are pruned first so a
+    /// registry nobody prunes (headless runs) stays bounded.
+    pub fn register(&self, spec: AgentSpec, cost_tracker: Arc<CostTracker>) -> String {
+        self.register_at(spec, cost_tracker, Utc::now())
+    }
+
+    /// [`register`](Self::register) with an explicit start time.
+    pub fn register_at(
+        &self,
+        spec: AgentSpec,
+        cost_tracker: Arc<CostTracker>,
+        now: DateTime<Utc>,
+    ) -> String {
+        self.prune_expired(now);
+        let id = spec.id.clone();
+        let entry = AgentEntry {
+            id: spec.id,
+            name: spec.name,
+            kind: spec.kind,
+            parent_id: spec.parent_id,
+            team_id: spec.team_id,
+            model: spec.model,
+            status: AgentStatus::Running,
+            started_at: now,
+            ended_at: None,
+            activity: AgentActivity::Starting,
+            turns: 0,
+            tool_calls: 0,
+            result_preview: None,
+            cost_tracker,
+            handles: AgentHandles::default(),
+        };
+        self.entries.write().insert(id.clone(), entry);
+        self.emit(AgentRegistryEvent::Registered { id: id.clone() });
+        id
+    }
+
+    /// Apply `f` to a live entry and notify subscribers. Returns `false` (and
+    /// does nothing) when the id is unknown or the agent already ended, so a
+    /// late progress event can never revive a finished agent.
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut AgentEntry)) -> bool {
+        let changed = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) if !entry.status.is_terminal() => {
+                    f(entry);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.emit(AgentRegistryEvent::Updated { id: id.to_string() });
+        }
+        changed
+    }
+
+    /// Set the current activity; notifies only when it actually changed.
+    pub fn set_activity(&self, id: &str, activity: AgentActivity) -> bool {
+        let unchanged = self
+            .entries
+            .read()
+            .get(id)
+            .is_some_and(|e| e.activity == activity);
+        if unchanged {
+            return false;
+        }
+        self.update(id, |e| e.activity = activity)
+    }
+
+    /// Mark an agent ended. The first call wins: a later call (for example
+    /// the loop returning after an external stop already marked it) is a
+    /// no-op and returns `false`.
+    pub fn finish(&self, id: &str, status: AgentStatus, result_preview: Option<String>) -> bool {
+        self.finish_at(id, status, result_preview, Utc::now())
+    }
+
+    /// [`finish`](Self::finish) with an explicit end time.
+    pub fn finish_at(
+        &self,
+        id: &str,
+        status: AgentStatus,
+        result_preview: Option<String>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        // A non-terminal status is not an end.
+        if !status.is_terminal() {
+            return false;
+        }
+        let finished = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) if !entry.status.is_terminal() => {
+                    entry.status = status.clone();
+                    entry.ended_at = Some(now);
+                    entry.activity = AgentActivity::Finished;
+                    entry.result_preview = result_preview;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if finished {
+            self.emit(AgentRegistryEvent::Finished {
+                id: id.to_string(),
+                status,
+            });
+        }
+        finished
+    }
+
+    /// Remove entries that ended more than the retention ago. Returns the
+    /// removed entries and notifies subscribers of each.
+    pub fn prune_expired(&self, now: DateTime<Utc>) -> Vec<AgentEntry> {
+        let retention = self.retention;
+        let removed: Vec<AgentEntry> = {
+            let mut entries = self.entries.write();
+            let expired: Vec<String> = entries
+                .values()
+                .filter(|e| !e.is_visible(now, retention))
+                .map(|e| e.id.clone())
+                .collect();
+            expired.iter().filter_map(|id| entries.remove(id)).collect()
+        };
+        for entry in &removed {
+            self.emit(AgentRegistryEvent::Removed {
+                id: entry.id.clone(),
+                status: entry.status.clone(),
+            });
+        }
+        removed
+    }
+
+    /// Look up one entry.
+    pub fn get(&self, id: &str) -> Option<AgentEntry> {
+        self.entries.read().get(id).cloned()
+    }
+
+    /// Every entry (including expired ones not pruned yet), oldest first.
+    pub fn snapshot(&self) -> Vec<AgentEntry> {
+        let mut all: Vec<AgentEntry> = self.entries.read().values().cloned().collect();
+        all.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+        all
+    }
+
+    /// Entries that should be shown at `now`, oldest first.
+    pub fn visible(&self, now: DateTime<Utc>) -> Vec<AgentEntry> {
+        let retention = self.retention;
+        let mut shown = self.snapshot();
+        shown.retain(|e| e.is_visible(now, retention));
+        shown
+    }
+
+    /// Number of agents still running (or waiting).
+    pub fn running_count(&self) -> usize {
+        self.entries
+            .read()
+            .values()
+            .filter(|e| !e.status.is_terminal())
+            .count()
+    }
+
+    /// Visible entries in tree order: each root (oldest first) followed by
+    /// its descendants depth-first. An entry whose parent is not visible is
+    /// shown as a root.
+    pub fn tree(&self, now: DateTime<Utc>) -> Vec<AgentTreeRow> {
+        build_tree(self.visible(now))
+    }
+
+    /// Attach the cancel token that stops this agent.
+    pub fn set_cancel_token(&self, id: &str, token: CancellationToken) -> bool {
+        self.set_handle(id, |h| h.cancel_token = Some(token))
+    }
+
+    /// The agent's cancel token, if one was attached.
+    pub fn cancel_token(&self, id: &str) -> Option<CancellationToken> {
+        self.entries
+            .read()
+            .get(id)
+            .and_then(|e| e.handles.cancel_token.clone())
+    }
+
+    /// Attach the agent's input-queue handle.
+    pub fn set_input_queue(&self, id: &str, handle: AgentHandle) -> bool {
+        self.set_handle(id, |h| h.input_queue = Some(handle))
+    }
+
+    /// The agent's input-queue handle, downcast to its concrete type.
+    pub fn input_queue<T: Any + Send + Sync>(&self, id: &str) -> Option<Arc<T>> {
+        let handle = self.entries.read().get(id)?.handles.input_queue.clone()?;
+        handle.downcast::<T>().ok()
+    }
+
+    /// Attach the agent's transcript handle.
+    pub fn set_transcript(&self, id: &str, handle: AgentHandle) -> bool {
+        self.set_handle(id, |h| h.transcript = Some(handle))
+    }
+
+    /// The agent's transcript handle, downcast to its concrete type.
+    pub fn transcript<T: Any + Send + Sync>(&self, id: &str) -> Option<Arc<T>> {
+        let handle = self.entries.read().get(id)?.handles.transcript.clone()?;
+        handle.downcast::<T>().ok()
+    }
+
+    /// Handles stay settable after the agent ended (a finished agent's
+    /// transcript is still worth opening), unlike progress fields.
+    fn set_handle(&self, id: &str, f: impl FnOnce(&mut AgentHandles)) -> bool {
+        let found = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) => {
+                    f(&mut entry.handles);
+                    true
+                }
+                None => false,
+            }
+        };
+        if found {
+            self.emit(AgentRegistryEvent::Updated { id: id.to_string() });
+        }
+        found
+    }
+}
+
+impl Default for AgentRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_RETENTION)
+    }
+}
+
+/// Order `entries` as a tree (see [`AgentRegistry::tree`]).
+pub fn build_tree(mut entries: Vec<AgentEntry>) -> Vec<AgentTreeRow> {
+    entries.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+    let present: std::collections::HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        match e.parent_id.as_deref() {
+            Some(parent) if parent != e.id && present.contains(parent) => {
+                children.entry(parent).or_default().push(i)
+            }
+            _ => roots.push(i),
+        }
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut visited = vec![false; entries.len()];
+    // Explicit stack instead of recursion; children pushed in reverse so
+    // they pop oldest first.
+    let mut stack: Vec<(usize, usize)> = roots.iter().rev().map(|&i| (i, 0)).collect();
+    while let Some((i, depth)) = stack.pop() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let kids = children.get(entries[i].id.as_str()).cloned().unwrap_or_default();
+        out.push(AgentTreeRow {
+            entry: entries[i].clone(),
+            depth,
+            child_count: kids.len(),
+        });
+        for &k in kids.iter().rev() {
+            stack.push((k, depth + 1));
+        }
+    }
+    // A parent cycle has no root; show such entries flat rather than lose them.
+    for (i, e) in entries.iter().enumerate() {
+        if !visited[i] {
+            out.push(AgentTreeRow {
+                entry: e.clone(),
+                depth: 0,
+                child_count: 0,
+            });
+        }
+    }
+    out
+}
+
+/// The process-wide registry every agent spawner reports to.
+static GLOBAL_AGENT_REGISTRY: once_cell::sync::Lazy<Arc<AgentRegistry>> =
+    once_cell::sync::Lazy::new(|| Arc::new(AgentRegistry::default()));
+
+/// Return the process-wide [`AgentRegistry`].
+pub fn global_agent_registry() -> Arc<AgentRegistry> {
+    GLOBAL_AGENT_REGISTRY.clone()
+}
+
+tokio::task_local! {
+    static CURRENT_AGENT_ID: String;
+}
+
+/// Id of the agent whose loop is running on this task, if any. Used to set
+/// `parent_id` when an agent starts another agent.
+pub fn current_agent_id() -> Option<String> {
+    CURRENT_AGENT_ID.try_with(|id| id.clone()).ok()
+}
+
+/// Run `fut` as agent `id`: inside it [`current_agent_id`] returns `id`.
+/// Tasks spawned from inside do not inherit it; capture the id first.
+pub async fn scope_agent<F: Future>(id: String, fut: F) -> F::Output {
+    CURRENT_AGENT_ID.scope(id, fut).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn reg() -> AgentRegistry {
+        AgentRegistry::new(DEFAULT_RETENTION)
+    }
+
+    #[test]
+    fn register_creates_running_entry() {
+        let r = reg();
+        let tracker = CostTracker::new();
+        let id = r.register_at(
+            AgentSpec::new("a1", "explore code", AgentKind::Background)
+                .model("anthropic/claude-sonnet-4")
+                .team("t1"),
+            tracker,
+            t0(),
+        );
+        assert_eq!(id, "a1");
+        let e = r.get("a1").unwrap();
+        assert_eq!(e.name, "explore code");
+        assert_eq!(e.kind, AgentKind::Background);
+        assert_eq!(e.status, AgentStatus::Running);
+        assert_eq!(e.activity, AgentActivity::Starting);
+        assert_eq!(e.model, "anthropic/claude-sonnet-4");
+        assert_eq!(e.team_id.as_deref(), Some("t1"));
+        assert_eq!(e.started_at, t0());
+        assert!(e.ended_at.is_none());
+        assert_eq!(r.running_count(), 1);
+    }
+
+    #[test]
+    fn update_changes_live_entry_and_usage_reads_tracker() {
+        let r = reg();
+        let tracker = CostTracker::new();
+        tracker.set_pricing(Some(crate::cost::ModelPricing::SONNET));
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Sync), tracker.clone(), t0());
+        assert!(r.update("a", |e| e.turns += 1));
+        assert!(r.set_activity("a", AgentActivity::Tool("Bash".into())));
+        // Same activity again: no change, no notification.
+        assert!(!r.set_activity("a", AgentActivity::Tool("Bash".into())));
+        tracker.add_usage(1_000_000, 100_000, 0, 0);
+        let e = r.get("a").unwrap();
+        assert_eq!(e.turns, 1);
+        assert_eq!(e.activity.to_string(), "Bash");
+        let u = e.usage();
+        assert_eq!(u.input_tokens, 1_000_000);
+        assert_eq!(u.output_tokens, 100_000);
+        assert_eq!(u.total_tokens(), 1_100_000);
+        assert!((u.cost_usd - 4.5).abs() < 1e-9, "3.0 + 1.5 = {}", u.cost_usd);
+        assert!(!r.update("missing", |e| e.turns += 1));
+    }
+
+    #[test]
+    fn finish_is_first_wins_and_freezes_progress() {
+        let r = reg();
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Background), CostTracker::new(), t0());
+        let end = t0() + Duration::seconds(5);
+        assert!(!r.finish_at("a", AgentStatus::Running, None, end), "non-terminal is not an end");
+        assert!(r.finish_at("a", AgentStatus::Stopped, None, end));
+        assert!(!r.finish_at("a", AgentStatus::Done, Some("late".into()), end));
+        let e = r.get("a").unwrap();
+        assert_eq!(e.status, AgentStatus::Stopped);
+        assert_eq!(e.ended_at, Some(end));
+        assert_eq!(e.activity, AgentActivity::Finished);
+        assert_eq!(e.elapsed(end + Duration::seconds(100)), Duration::seconds(5));
+        assert!(!r.update("a", |e| e.turns = 99), "ended agents take no progress");
+        assert_eq!(r.get("a").unwrap().turns, 0);
+        assert_eq!(r.running_count(), 0);
+    }
+
+    #[test]
+    fn retention_hides_then_prunes_after_30s() {
+        let r = reg();
+        r.register_at(AgentSpec::new("done", "d", AgentKind::Background), CostTracker::new(), t0());
+        r.register_at(AgentSpec::new("live", "l", AgentKind::Background), CostTracker::new(), t0());
+        let end = t0() + Duration::seconds(10);
+        r.finish_at("done", AgentStatus::Done, Some("ok".into()), end);
+
+        // 29.9 s after the end: still shown, nothing pruned.
+        let before = end + Duration::milliseconds(29_900);
+        assert_eq!(r.visible(before).len(), 2);
+        assert!(r.prune_expired(before).is_empty());
+
+        // 30 s after the end: hidden and pruned; the running one stays.
+        let after = end + Duration::seconds(30);
+        let shown: Vec<String> = r.visible(after).into_iter().map(|e| e.id).collect();
+        assert_eq!(shown, vec!["live".to_string()]);
+        let removed = r.prune_expired(after);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, "done");
+        assert!(r.get("done").is_none());
+        assert!(r.get("live").is_some());
+        // Running agents never expire.
+        assert!(r.prune_expired(after + Duration::days(1)).is_empty());
+    }
+
+    #[test]
+    fn register_prunes_expired_entries() {
+        let r = reg();
+        r.register_at(AgentSpec::new("old", "o", AgentKind::Sync), CostTracker::new(), t0());
+        r.finish_at("old", AgentStatus::Done, None, t0());
+        r.register_at(
+            AgentSpec::new("new", "n", AgentKind::Sync),
+            CostTracker::new(),
+            t0() + Duration::seconds(31),
+        );
+        assert!(r.get("old").is_none());
+        assert_eq!(r.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn tree_nests_children_under_parents() {
+        let r = reg();
+        let s = |id: &str, parent: Option<&str>, secs: i64| {
+            r.register_at(
+                AgentSpec::new(id, id, AgentKind::Background).parent(parent.map(String::from)),
+                CostTracker::new(),
+                t0() + Duration::seconds(secs),
+            );
+        };
+        s("root1", None, 0);
+        s("root2", None, 1);
+        s("child1b", Some("root1"), 3);
+        s("child1a", Some("root1"), 2);
+        s("grandchild", Some("child1a"), 4);
+        s("orphan", Some("gone"), 5);
+        let rows = r.tree(t0() + Duration::seconds(10));
+        let got: Vec<(String, usize, usize)> = rows
+            .iter()
+            .map(|row| (row.entry.id.clone(), row.depth, row.child_count))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("root1".into(), 0, 2),
+                ("child1a".into(), 1, 1),
+                ("grandchild".into(), 2, 0),
+                ("child1b".into(), 1, 0),
+                ("root2".into(), 0, 0),
+                ("orphan".into(), 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_survives_parent_cycles() {
+        let r = reg();
+        r.register_at(
+            AgentSpec::new("a", "a", AgentKind::Sync).parent(Some("b".into())),
+            CostTracker::new(),
+            t0(),
+        );
+        r.register_at(
+            AgentSpec::new("b", "b", AgentKind::Sync).parent(Some("a".into())),
+            CostTracker::new(),
+            t0(),
+        );
+        assert_eq!(r.tree(t0()).len(), 2);
+    }
+
+    #[test]
+    fn subscription_sees_lifecycle_in_order() {
+        let r = reg();
+        let mut rx = r.subscribe();
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Team), CostTracker::new(), t0());
+        r.set_activity("a", AgentActivity::Thinking);
+        r.finish_at("a", AgentStatus::Done, None, t0());
+        r.prune_expired(t0() + Duration::seconds(31));
+        let mut got = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            got.push(ev);
+        }
+        assert_eq!(
+            got,
+            vec![
+                AgentRegistryEvent::Registered { id: "a".into() },
+                AgentRegistryEvent::Updated { id: "a".into() },
+                AgentRegistryEvent::Finished {
+                    id: "a".into(),
+                    status: AgentStatus::Done
+                },
+                AgentRegistryEvent::Removed {
+                    id: "a".into(),
+                    status: AgentStatus::Done
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn handles_store_cancel_token_and_typed_slots() {
+        #[derive(Debug, PartialEq)]
+        struct Queue(u32);
+        let r = reg();
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Background), CostTracker::new(), t0());
+        let token = CancellationToken::new();
+        assert!(r.set_cancel_token("a", token.clone()));
+        r.cancel_token("a").unwrap().cancel();
+        assert!(token.is_cancelled());
+
+        assert!(r.set_input_queue("a", Arc::new(Queue(7))));
+        assert_eq!(r.input_queue::<Queue>("a").as_deref(), Some(&Queue(7)));
+        assert!(r.input_queue::<String>("a").is_none(), "wrong type downcasts to None");
+
+        r.finish_at("a", AgentStatus::Done, None, t0());
+        assert!(r.set_transcript("a", Arc::new(String::from("log"))), "settable after end");
+        assert_eq!(r.transcript::<String>("a").as_deref().map(String::as_str), Some("log"));
+        assert!(!r.set_cancel_token("missing", CancellationToken::new()));
+    }
+
+    #[tokio::test]
+    async fn current_agent_id_is_scoped_to_the_task() {
+        assert_eq!(current_agent_id(), None);
+        let inner = scope_agent("outer".to_string(), async {
+            let outer = current_agent_id();
+            let nested = scope_agent("inner".to_string(), async { current_agent_id() }).await;
+            (outer, nested, current_agent_id())
+        })
+        .await;
+        assert_eq!(
+            inner,
+            (Some("outer".into()), Some("inner".into()), Some("outer".into()))
+        );
+        assert_eq!(current_agent_id(), None);
+    }
+}

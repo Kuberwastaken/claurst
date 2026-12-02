@@ -6005,11 +6005,24 @@ pub mod cost {
         cache_read_tokens: AtomicU64,
         pricing: parking_lot::RwLock<Option<ModelPricing>>,
         subscription: AtomicBool,
+        /// Tracker that also receives every `add_usage` (see [`Self::child_of`]).
+        parent: Option<Arc<CostTracker>>,
     }
 
     impl CostTracker {
         pub fn new() -> Arc<Self> {
             Arc::new(Self::default())
+        }
+
+        /// A tracker for one sub-agent: it counts that agent's own usage and
+        /// forwards every `add_usage` to `parent`, so session totals stay
+        /// exactly as before. Pricing and subscription are set on the child
+        /// separately (they default to unknown / per-token).
+        pub fn child_of(parent: Arc<CostTracker>) -> Arc<Self> {
+            Arc::new(Self {
+                parent: Some(parent),
+                ..Default::default()
+            })
         }
 
         pub fn with_model(model: &str) -> Arc<Self> {
@@ -6060,6 +6073,9 @@ pub mod cost {
                 .fetch_add(cache_creation, Ordering::Relaxed);
             self.cache_read_tokens
                 .fetch_add(cache_read, Ordering::Relaxed);
+            if let Some(parent) = &self.parent {
+                parent.add_usage(input, output, cache_creation, cache_read);
+            }
         }
 
         pub fn total_cost_usd(&self) -> f64 {
@@ -6478,6 +6494,7 @@ pub use oauth::OAuthTokens;
 //              system_prompt, memdir, oauth_config
 // ---------------------------------------------------------------------------
 pub mod accounts;
+pub mod agent_registry;
 pub mod analytics;
 pub mod bash_classifier;
 pub mod codex_oauth;
@@ -7700,6 +7717,29 @@ mod tests {
         tracker.set_pricing(Some(cost::ModelPricing::HAIKU));
         tracker.add_usage(1_000_000, 1_000_000, 0, 0);
         assert_eq!(tracker.total_cost_usd(), 0.80 + 4.0);
+    }
+
+    #[test]
+    fn child_tracker_counts_own_usage_and_forwards_to_parent() {
+        let parent = CostTracker::with_model("claude-sonnet-4-5");
+        parent.add_usage(10, 1, 0, 0);
+        let child = CostTracker::child_of(parent.clone());
+        child.set_pricing(Some(cost::ModelPricing::HAIKU));
+        child.add_usage(1_000_000, 1_000_000, 5, 7);
+
+        // The child sees only its own usage, priced at its own rate.
+        assert_eq!(child.input_tokens(), 1_000_000);
+        assert_eq!(child.output_tokens(), 1_000_000);
+        assert_eq!(child.cache_creation_tokens(), 5);
+        assert_eq!(child.cache_read_tokens(), 7);
+        let haiku = 0.80 + 4.0 + (5.0 * 1.0 + 7.0 * 0.08) / 1_000_000.0;
+        assert!((child.total_cost_usd() - haiku).abs() < 1e-12);
+
+        // The parent's totals include the child's usage, as before.
+        assert_eq!(parent.input_tokens(), 1_000_010);
+        assert_eq!(parent.output_tokens(), 1_000_001);
+        assert_eq!(parent.cache_creation_tokens(), 5);
+        assert_eq!(parent.cache_read_tokens(), 7);
     }
 
     #[test]
