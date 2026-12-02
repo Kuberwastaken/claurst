@@ -1,0 +1,720 @@
+//! Live agent panel, drawn directly under the prompt input.
+//!
+//! One row per sub-agent from the core agent registry, nested as a tree:
+//!
+//! ```text
+//!  ● explore auth module (+1)  Grep  12s  3.4k tokens  [bg]
+//!    ● read config files  thinking  4s  812 tokens
+//!  ✓ summarize tests  done  41s  9.1k tokens
+//! ```
+//!
+//! The panel takes no rows when there are no agents, at most
+//! [`MAX_VISIBLE_ROWS`] rows, then a `+N more` line. Finished agents stay for
+//! the registry's retention (30 s) and then leave; after a successful agent
+//! leaves, the footer shows [`TASKS_HINT`] for [`TASKS_HINT_DURATION`].
+//!
+//! Keys: Down from an empty prompt focuses the panel, Up/Down move, Up on the
+//! first row or Esc returns to the prompt, typing returns to the prompt with
+//! the keystroke. Enter (open transcript) and `x` (stop) report that they
+//! arrive in a later phase.
+
+use crate::agents_view::{AgentInfo, AgentRole, AgentStatus as MenuAgentStatus};
+use crate::app::App;
+use crate::notifications::NotificationKind;
+use chrono::{DateTime, Duration, Utc};
+use claurst_core::agent_registry::{
+    global_agent_registry, AgentActivity, AgentEntry, AgentKind, AgentRegistry,
+    AgentRegistryEvent, AgentStatus, AgentTreeRow,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget};
+use std::cell::Cell;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+/// Agent rows shown before the `+N more` line.
+pub const MAX_VISIBLE_ROWS: usize = 8;
+
+/// Footer hint shown after a successful agent leaves the panel.
+pub const TASKS_HINT: &str = "/tasks to see agents";
+
+/// How long [`TASKS_HINT`] stays in the footer.
+pub const TASKS_HINT_DURATION: Duration = Duration::seconds(30);
+
+/// Status shown for Enter on a row until the transcript view exists.
+pub const OPEN_TRANSCRIPT_MSG: &str = "Open agent transcript: available in phase 2";
+
+/// Status shown for `x` on a row until stopping agents exists.
+pub const STOP_AGENT_MSG: &str = "Stop agent: available in phase 2";
+
+/// How long those status messages stay up.
+const STATUS_SECS: u64 = 4;
+
+/// Longest name / activity text before it is cut with an ellipsis.
+const NAME_MAX_CHARS: usize = 40;
+const ACTIVITY_MAX_CHARS: usize = 32;
+
+/// Rows the panel needs for `total` agents: 0 when empty, one per agent up
+/// to [`MAX_VISIBLE_ROWS`], plus one `+N more` line beyond that.
+pub fn panel_height(total: usize) -> u16 {
+    match total {
+        0 => 0,
+        n if n <= MAX_VISIBLE_ROWS => n as u16,
+        _ => MAX_VISIBLE_ROWS as u16 + 1,
+    }
+}
+
+/// Index of the first agent row shown, keeping `selected` in view.
+pub fn window_start(total: usize, selected: Option<usize>) -> usize {
+    if total <= MAX_VISIBLE_ROWS {
+        return 0;
+    }
+    let last_start = total - MAX_VISIBLE_ROWS;
+    match selected {
+        Some(sel) if sel >= MAX_VISIBLE_ROWS => (sel + 1 - MAX_VISIBLE_ROWS).min(last_start),
+        _ => 0,
+    }
+}
+
+/// Panel focus, selection and the footer-hint timer.
+pub struct AgentsPanelState {
+    registry: Arc<AgentRegistry>,
+    events: broadcast::Receiver<AgentRegistryEvent>,
+    /// The panel owns the keyboard (Up/Down/Enter/x/Esc).
+    pub focused: bool,
+    /// Selected row in tree order.
+    pub selected: usize,
+    tasks_hint_until: Option<DateTime<Utc>>,
+    /// Where the panel was drawn last frame (zero height when empty).
+    pub last_area: Cell<Rect>,
+}
+
+impl AgentsPanelState {
+    /// A panel over the process-wide agent registry.
+    pub fn new() -> Self {
+        Self::with_registry(global_agent_registry())
+    }
+
+    /// A panel over `registry` (tests use a private one).
+    pub fn with_registry(registry: Arc<AgentRegistry>) -> Self {
+        let events = registry.subscribe();
+        Self {
+            registry,
+            events,
+            focused: false,
+            selected: 0,
+            tasks_hint_until: None,
+            last_area: Cell::new(Rect::default()),
+        }
+    }
+
+    pub fn registry(&self) -> &Arc<AgentRegistry> {
+        &self.registry
+    }
+
+    /// Rows to show at `now`, in tree order.
+    pub fn rows(&self, now: DateTime<Utc>) -> Vec<AgentTreeRow> {
+        self.registry.tree(now)
+    }
+
+    /// Per-frame upkeep: prune expired agents, start the footer hint when a
+    /// successful agent left, keep the selection on a real row.
+    pub fn tick(&mut self, now: DateTime<Utc>) {
+        self.registry.prune_expired(now);
+        loop {
+            match self.events.try_recv() {
+                Ok(AgentRegistryEvent::Removed {
+                    status: AgentStatus::Done,
+                    ..
+                }) => self.tasks_hint_until = Some(now + TASKS_HINT_DURATION),
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(broadcast::error::TryRecvError::Empty)
+                | Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        if self
+            .tasks_hint_until
+            .is_some_and(|until| now >= until)
+        {
+            self.tasks_hint_until = None;
+        }
+        let total = self.registry.tree(now).len();
+        if total == 0 {
+            self.blur();
+        } else if self.selected >= total {
+            self.selected = total - 1;
+        }
+    }
+
+    /// `true` while the footer should show [`TASKS_HINT`].
+    pub fn tasks_hint_visible(&self, now: DateTime<Utc>) -> bool {
+        self.tasks_hint_until.is_some_and(|until| now < until)
+    }
+
+    pub fn focus(&mut self) {
+        self.focused = true;
+        self.selected = 0;
+    }
+
+    pub fn blur(&mut self) {
+        self.focused = false;
+        self.selected = 0;
+    }
+
+    /// The selected row while focused.
+    pub fn selected_row(&self, now: DateTime<Utc>) -> Option<AgentTreeRow> {
+        if !self.focused {
+            return None;
+        }
+        self.rows(now).into_iter().nth(self.selected)
+    }
+}
+
+impl Default for AgentsPanelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `12s`, `3m 05s`, `1h 02m`.
+pub fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// `812`, `3.4k`, `1.2M`.
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+fn status_glyph(status: &AgentStatus) -> (&'static str, Color) {
+    match status {
+        AgentStatus::Running => ("●", Color::Green),
+        AgentStatus::Waiting => ("◐", Color::Yellow),
+        AgentStatus::Done => ("✓", Color::Green),
+        AgentStatus::Failed(_) => ("✗", Color::Red),
+        AgentStatus::Stopped => ("■", Color::DarkGray),
+    }
+}
+
+/// What the activity column says: live activity while running, the end
+/// state after.
+fn activity_text(entry: &AgentEntry) -> String {
+    match &entry.status {
+        AgentStatus::Running => entry.activity.to_string(),
+        AgentStatus::Waiting => AgentActivity::WaitingForInput.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One panel row.
+pub fn row_line(row: &AgentTreeRow, now: DateTime<Utc>, selected: bool) -> Line<'static> {
+    let e = &row.entry;
+    let (glyph, glyph_color) = status_glyph(&e.status);
+    let finished = e.status.is_terminal();
+    let name_style = if finished {
+        Style::default().fg(Color::Gray)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    let dim = Style::default().fg(Color::DarkGray);
+    let activity_style = match &e.status {
+        AgentStatus::Running => Style::default().fg(Color::Cyan),
+        AgentStatus::Failed(_) => Style::default().fg(Color::Red),
+        _ => dim,
+    };
+
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(glyph, Style::default().fg(glyph_color)),
+        Span::raw(" "),
+        Span::raw("  ".repeat(row.depth)),
+        Span::styled(truncate(&e.name, NAME_MAX_CHARS), name_style),
+    ];
+    if row.child_count > 0 {
+        spans.push(Span::styled(format!(" (+{})", row.child_count), dim));
+    }
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(
+        truncate(&activity_text(e), ACTIVITY_MAX_CHARS),
+        activity_style,
+    ));
+    spans.push(Span::styled(
+        format!("  {}", format_elapsed(e.elapsed(now))),
+        dim,
+    ));
+    spans.push(Span::styled(
+        format!("  {} tokens", format_tokens(e.usage().total_tokens())),
+        dim,
+    ));
+    match e.kind {
+        AgentKind::Background => spans.push(Span::styled("  [bg]", dim)),
+        AgentKind::Team => spans.push(Span::styled(
+            format!("  [team {}]", e.team_id.as_deref().unwrap_or("?")),
+            dim,
+        )),
+        AgentKind::Sync => {}
+    }
+
+    let line = Line::from(spans);
+    if selected {
+        line.style(Style::default().add_modifier(Modifier::REVERSED))
+    } else {
+        line
+    }
+}
+
+/// Draw the panel for `rows` into `area` (which should be
+/// [`panel_height`]`(rows.len())` tall).
+pub fn render_agents_panel(
+    rows: &[AgentTreeRow],
+    state: &AgentsPanelState,
+    now: DateTime<Utc>,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    if rows.is_empty() || area.height == 0 {
+        return;
+    }
+    let selected = state.focused.then_some(state.selected);
+    let start = window_start(rows.len(), selected);
+    let shown = rows.len().min(MAX_VISIBLE_ROWS);
+    let mut lines: Vec<Line> = rows[start..start + shown]
+        .iter()
+        .enumerate()
+        .map(|(i, row)| row_line(row, now, selected == Some(start + i)))
+        .collect();
+    if rows.len() > MAX_VISIBLE_ROWS {
+        lines.push(Line::from(Span::styled(
+            format!("   +{} more", rows.len() - MAX_VISIBLE_ROWS),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    Paragraph::new(lines).render(area, buf);
+}
+
+/// The `/agents` menu's "Active now" rows, from the registry.
+pub fn active_agent_infos(rows: &[AgentTreeRow]) -> Vec<AgentInfo> {
+    rows.iter()
+        .map(|row| {
+            let e = &row.entry;
+            AgentInfo {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                status: match &e.status {
+                    AgentStatus::Running => MenuAgentStatus::Running,
+                    AgentStatus::Waiting => MenuAgentStatus::WaitingForTool,
+                    AgentStatus::Done => MenuAgentStatus::Complete,
+                    AgentStatus::Failed(_) => MenuAgentStatus::Failed,
+                    AgentStatus::Stopped => MenuAgentStatus::Stopped,
+                },
+                current_tool: match &e.activity {
+                    AgentActivity::Tool(name) => Some(name.clone()),
+                    _ => None,
+                },
+                turns_completed: e.turns,
+                is_coordinator: false,
+                last_output: Some(
+                    e.result_preview
+                        .clone()
+                        .unwrap_or_else(|| activity_text(e)),
+                ),
+                agent_role: AgentRole::Normal,
+                model_name: (!e.model.is_empty()).then(|| e.model.clone()),
+                cost_usd: e.usage().cost_usd,
+            }
+        })
+        .collect()
+}
+
+impl App {
+    /// Panel key handling. Returns `true` when the key was consumed.
+    pub fn handle_agents_panel_key(&mut self, key: KeyEvent) -> bool {
+        let now = Utc::now();
+        if !self.agents_panel.focused {
+            let opens = key.code == KeyCode::Down
+                && key.modifiers == KeyModifiers::NONE
+                && self.prompt_input.text.is_empty()
+                && self.prompt_input.history_pos.is_none()
+                && self.prompt_input.suggestions.is_empty()
+                && !self.any_modal_open()
+                && !self.agents_panel.rows(now).is_empty();
+            if opens {
+                self.agents_panel.focus();
+            }
+            return opens;
+        }
+        if self.any_modal_open() {
+            self.agents_panel.blur();
+            return false;
+        }
+        // Global shortcuts (Ctrl+C, Alt+…) keep working while focused.
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return false;
+        }
+        let total = self.agents_panel.rows(now).len();
+        if total == 0 {
+            self.agents_panel.blur();
+            return false;
+        }
+        match key.code {
+            KeyCode::Up => {
+                if self.agents_panel.selected == 0 {
+                    self.agents_panel.blur();
+                } else {
+                    self.agents_panel.selected -= 1;
+                }
+                true
+            }
+            KeyCode::Down => {
+                self.agents_panel.selected = (self.agents_panel.selected + 1).min(total - 1);
+                true
+            }
+            KeyCode::Esc => {
+                self.agents_panel.blur();
+                true
+            }
+            KeyCode::Enter => {
+                self.push_notification(
+                    NotificationKind::Info,
+                    OPEN_TRANSCRIPT_MSG.to_string(),
+                    Some(STATUS_SECS),
+                );
+                true
+            }
+            KeyCode::Char('x') => {
+                self.push_notification(
+                    NotificationKind::Info,
+                    STOP_AGENT_MSG.to_string(),
+                    Some(STATUS_SECS),
+                );
+                true
+            }
+            KeyCode::Char(_) => {
+                // Typing goes back to the prompt, keystroke included.
+                self.agents_panel.blur();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Per-frame panel upkeep; also keeps an open `/agents` menu's "Active
+    /// now" list live.
+    pub fn tick_agents_panel(&mut self) {
+        let now = Utc::now();
+        self.agents_panel.tick(now);
+        if self.agents_menu.visible {
+            self.agents_menu.active_agents = active_agent_infos(&self.agents_panel.rows(now));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claurst_core::agent_registry::{AgentSpec, DEFAULT_RETENTION};
+    use claurst_core::config::Config;
+    use claurst_core::cost::CostTracker;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn registry() -> Arc<AgentRegistry> {
+        Arc::new(AgentRegistry::new(DEFAULT_RETENTION))
+    }
+
+    fn add(r: &AgentRegistry, id: &str, kind: AgentKind, parent: Option<&str>, at: DateTime<Utc>) {
+        r.register_at(
+            AgentSpec::new(id, format!("agent {id}"), kind).parent(parent.map(String::from)),
+            CostTracker::new(),
+            at,
+        );
+    }
+
+    fn buffer_lines(buf: &Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn render_rows(state: &AgentsPanelState, now: DateTime<Utc>, width: u16) -> Vec<String> {
+        let rows = state.rows(now);
+        let area = Rect::new(0, 0, width, panel_height(rows.len()));
+        let mut buf = Buffer::empty(area);
+        render_agents_panel(&rows, state, now, area, &mut buf);
+        buffer_lines(&buf)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn app_with(registry: Arc<AgentRegistry>) -> App {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.agents_panel = AgentsPanelState::with_registry(registry);
+        app
+    }
+
+    #[test]
+    fn height_is_zero_when_empty_and_capped_with_more_line() {
+        assert_eq!(panel_height(0), 0);
+        assert_eq!(panel_height(1), 1);
+        assert_eq!(panel_height(8), 8);
+        assert_eq!(panel_height(9), 9);
+        assert_eq!(panel_height(40), 9);
+    }
+
+    #[test]
+    fn rows_show_tree_status_activity_elapsed_tokens_and_tags() {
+        let r = registry();
+        let tracker = CostTracker::new();
+        tracker.add_usage(1_200, 300, 0, 0);
+        r.register_at(
+            AgentSpec::new("p", "explore auth", AgentKind::Background),
+            tracker,
+            t0(),
+        );
+        r.set_activity("p", AgentActivity::Tool("Grep".into()));
+        add(&r, "c", AgentKind::Sync, Some("p"), t0() + Duration::seconds(2));
+        r.register_at(
+            AgentSpec::new("t", "reviewer", AgentKind::Team).team("alpha"),
+            CostTracker::new(),
+            t0() + Duration::seconds(3),
+        );
+        r.finish_at("t", AgentStatus::Done, None, t0() + Duration::seconds(10));
+        let state = AgentsPanelState::with_registry(r);
+        // 25 s after the team member ended: still inside the 30 s retention.
+        let lines = render_rows(&state, t0() + Duration::seconds(35), 100);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], " ● explore auth (+1)  Grep  35s  1.5k tokens  [bg]");
+        assert_eq!(lines[1], " ●   agent c  starting  33s  0 tokens");
+        assert_eq!(lines[2], " ✓ reviewer  done  7s  0 tokens  [team alpha]");
+    }
+
+    #[test]
+    fn more_than_eight_agents_show_plus_n_more_and_keep_selection_visible() {
+        let r = registry();
+        for i in 0..11 {
+            add(&r, &format!("{i:02}"), AgentKind::Background, None, t0() + Duration::seconds(i));
+        }
+        let mut state = AgentsPanelState::with_registry(r);
+        let now = t0() + Duration::seconds(20);
+        let lines = render_rows(&state, now, 80);
+        assert_eq!(lines.len(), 9);
+        assert!(lines[0].contains("agent 00"));
+        assert!(lines[7].contains("agent 07"));
+        assert_eq!(lines[8], "   +3 more");
+
+        state.focused = true;
+        state.selected = 10;
+        let lines = render_rows(&state, now, 80);
+        assert!(lines[0].contains("agent 03"), "window scrolled: {lines:?}");
+        assert!(lines[7].contains("agent 10"));
+        assert_eq!(window_start(11, Some(10)), 3);
+        assert_eq!(window_start(11, Some(2)), 0);
+        assert_eq!(window_start(5, Some(4)), 0);
+    }
+
+    #[test]
+    fn tick_prunes_after_retention_and_shows_tasks_hint_for_successes_only() {
+        let r = registry();
+        add(&r, "ok", AgentKind::Background, None, t0());
+        add(&r, "bad", AgentKind::Background, None, t0());
+        let mut state = AgentsPanelState::with_registry(r.clone());
+        r.finish_at("bad", AgentStatus::Failed("boom".into()), None, t0());
+        state.tick(t0() + Duration::seconds(31));
+        assert!(r.get("bad").is_none());
+        assert!(!state.tasks_hint_visible(t0() + Duration::seconds(31)), "failures give no hint");
+
+        let end = t0() + Duration::seconds(40);
+        r.finish_at("ok", AgentStatus::Done, None, end);
+        state.tick(end + Duration::seconds(29));
+        assert_eq!(state.rows(end + Duration::seconds(29)).len(), 1, "still shown at 29 s");
+        let left = end + Duration::seconds(30);
+        state.tick(left);
+        assert!(state.rows(left).is_empty(), "gone at 30 s");
+        assert!(state.tasks_hint_visible(left));
+        assert!(state.tasks_hint_visible(left + Duration::seconds(29)));
+        state.tick(left + Duration::seconds(30));
+        assert!(!state.tasks_hint_visible(left + Duration::seconds(30)));
+    }
+
+    /// Full-app render: no agents means no panel rows and the stock layout
+    /// (prompt directly above the footer); with agents the rows sit directly
+    /// under the prompt input, above the footer.
+    #[test]
+    fn panel_renders_directly_under_prompt_input_in_full_layout() {
+        let r = registry();
+        let app = app_with(r.clone());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let input = app.last_input_area.get();
+        assert_eq!(app.agents_panel.last_area.get().height, 0);
+        assert_eq!(input.y + input.height, 23, "prompt sits right above the footer row");
+
+        let now = Utc::now();
+        r.register_at(
+            AgentSpec::new("a1", "build the parser", AgentKind::Background),
+            CostTracker::new(),
+            now,
+        );
+        r.register_at(
+            AgentSpec::new("a2", "write the tests", AgentKind::Background),
+            CostTracker::new(),
+            now,
+        );
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let input_after = app.last_input_area.get();
+        let panel = app.agents_panel.last_area.get();
+        assert_eq!(panel.height, 2);
+        assert_eq!(panel.y, input_after.y + input_after.height, "panel directly under the prompt");
+        assert_eq!(panel.y + panel.height, 23, "footer directly under the panel");
+        assert_eq!(input_after.height, input.height, "prompt keeps its size");
+
+        let lines = buffer_lines(terminal.backend().buffer());
+        assert!(lines[panel.y as usize].contains("build the parser"), "{lines:#?}");
+        assert!(lines[panel.y as usize + 1].contains("write the tests"));
+        assert!(lines[panel.y as usize].contains("[bg]"));
+    }
+
+    #[test]
+    fn keys_focus_move_and_leave_the_panel() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        // No agents: Down does not focus.
+        app.handle_key_event(key(KeyCode::Down));
+        assert!(!app.agents_panel.focused);
+
+        let now = Utc::now();
+        add(&r, "a", AgentKind::Background, None, now);
+        add(&r, "b", AgentKind::Background, None, now + Duration::milliseconds(1));
+
+        app.handle_key_event(key(KeyCode::Down));
+        assert!(app.agents_panel.focused, "Down from an empty prompt focuses");
+        assert_eq!(app.agents_panel.selected, 0);
+        app.handle_key_event(key(KeyCode::Down));
+        assert_eq!(app.agents_panel.selected, 1);
+        app.handle_key_event(key(KeyCode::Down));
+        assert_eq!(app.agents_panel.selected, 1, "clamped at the last row");
+        assert_eq!(app.agents_panel.selected_row(now).unwrap().entry.id, "b");
+        app.handle_key_event(key(KeyCode::Up));
+        assert_eq!(app.agents_panel.selected, 0);
+        app.handle_key_event(key(KeyCode::Up));
+        assert!(!app.agents_panel.focused, "Up on the first row returns to the prompt");
+
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Esc));
+        assert!(!app.agents_panel.focused, "Esc returns to the prompt");
+
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Enter));
+        assert_eq!(app.notifications.current().unwrap().message, OPEN_TRANSCRIPT_MSG);
+        app.handle_key_event(key(KeyCode::Char('x')));
+        assert_eq!(app.notifications.current().unwrap().message, STOP_AGENT_MSG);
+        assert!(app.agents_panel.focused, "Enter and x keep focus");
+        assert!(app.prompt_input.text.is_empty(), "x was not typed into the prompt");
+
+        app.handle_key_event(key(KeyCode::Char('h')));
+        assert!(!app.agents_panel.focused, "typing returns to the prompt");
+        assert_eq!(app.prompt_input.text, "h", "with the keystroke");
+
+        // Non-empty prompt: Down is the prompt's again.
+        app.handle_key_event(key(KeyCode::Down));
+        assert!(!app.agents_panel.focused);
+    }
+
+    #[test]
+    fn tick_unfocuses_when_the_last_agent_leaves() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let now = Utc::now();
+        add(&r, "a", AgentKind::Sync, None, now - Duration::seconds(60));
+        app.handle_key_event(key(KeyCode::Down));
+        assert!(app.agents_panel.focused);
+        r.finish_at("a", AgentStatus::Done, None, now - Duration::seconds(31));
+        app.tick_agents_panel();
+        assert!(!app.agents_panel.focused);
+        assert!(r.get("a").is_none());
+        assert!(app.agents_panel.tasks_hint_visible(Utc::now()));
+    }
+
+    #[test]
+    fn active_now_rows_come_from_the_registry() {
+        let r = registry();
+        let tracker = CostTracker::new();
+        tracker.set_pricing(Some(claurst_core::cost::ModelPricing::SONNET));
+        tracker.add_usage(1_000_000, 0, 0, 0);
+        r.register_at(
+            AgentSpec::new("real-id-1", "indexer", AgentKind::Background).model("anthropic/claude-sonnet-4-5"),
+            tracker,
+            t0(),
+        );
+        r.set_activity("real-id-1", AgentActivity::Tool("Bash".into()));
+        r.update("real-id-1", |e| e.turns = 3);
+        let infos = active_agent_infos(&r.tree(t0()));
+        assert_eq!(infos.len(), 1);
+        let a = &infos[0];
+        assert_eq!(a.id, "real-id-1");
+        assert_eq!(a.status, MenuAgentStatus::Running);
+        assert_eq!(a.current_tool.as_deref(), Some("Bash"));
+        assert_eq!(a.turns_completed, 3);
+        assert_eq!(a.model_name.as_deref(), Some("anthropic/claude-sonnet-4-5"));
+        assert!((a.cost_usd - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn formatting_helpers() {
+        assert_eq!(format_elapsed(Duration::seconds(9)), "9s");
+        assert_eq!(format_elapsed(Duration::seconds(185)), "3m 05s");
+        assert_eq!(format_elapsed(Duration::seconds(3720)), "1h 02m");
+        assert_eq!(format_tokens(812), "812");
+        assert_eq!(format_tokens(3_449), "3.4k");
+        assert_eq!(format_tokens(1_250_000), "1.2M");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("abc", 4), "abc");
+    }
+}

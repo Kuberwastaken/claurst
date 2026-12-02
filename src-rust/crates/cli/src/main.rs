@@ -2548,6 +2548,8 @@ async fn run_interactive(
         app.frame_count = app.frame_count.wrapping_add(1);
         app.tick_rustle_pose();
         app.notifications.tick();
+        // Prune finished agents past retention, update the agent panel.
+        app.tick_agents_panel();
 
         // Process file injection dialog outcome (if any)
         if let Some((outcome, pending_input, pending_imgs)) = app.file_injection_dialog.take_outcome() {
@@ -2693,7 +2695,8 @@ async fn run_interactive(
 
                     // Enter => submit input (but NOT when ANY dialog/overlay is open —
                     // dialogs handle their own Enter in handle_key_event).
-                    let any_dialog_open = app.any_modal_open();
+                    // A focused agent panel takes Enter (open agent) too.
+                    let any_dialog_open = app.any_modal_open() || app.agents_panel.focused;
                     // Only a bare Enter submits/queues. A *modified* Enter
                     // (Shift/Alt/Ctrl+Enter) means "insert a newline" and must
                     // fall through to app.handle_key_event below, which inserts

@@ -577,7 +577,9 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         size,
     );
 
-    let prompt_focused = app.permission_request.is_none() && !app.history_search_overlay.visible;
+    let prompt_focused = app.permission_request.is_none()
+        && !app.history_search_overlay.visible
+        && !app.agents_panel.focused;
     // Suggestions popup tracks whether the prompt accepts input, not whether
     // it is the focused widget. Text entry is allowed during streaming so the
     // user can queue the next message, so the typeahead popup must follow
@@ -630,6 +632,10 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         .map_or(0, |text| u16::try_from(text.lines().count().max(1)).unwrap_or(u16::MAX));
     let dock_lines = queued_dock_lines(app);
     let dock_height = u16::try_from(dock_lines.len()).unwrap_or(u16::MAX);
+    // Live agent panel: directly below the prompt, zero rows without agents.
+    let now = chrono::Utc::now();
+    let agent_rows = app.agents_panel.rows(now);
+    let agents_panel_height = crate::agents_panel::panel_height(agent_rows.len());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -638,14 +644,17 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             Constraint::Length(status_height),
             Constraint::Length(dock_height),
             Constraint::Length(prompt_height),
+            Constraint::Length(agents_panel_height),
             Constraint::Length(suggestions_height),
             Constraint::Length(status_line_height),
             Constraint::Length(1),
         ])
         .split(size);
-    // Take the dock slot out so the indices below keep naming the same rows.
+    // Take the dock and agent panel slots out so the indices below keep
+    // naming the same rows.
     let dock_area = chunks[3];
-    let chunks = [chunks[0], chunks[1], chunks[2], chunks[4], chunks[5], chunks[6], chunks[7]];
+    let agents_panel_area = chunks[5];
+    let chunks = [chunks[0], chunks[1], chunks[2], chunks[4], chunks[6], chunks[7], chunks[8]];
 
     render_messages(frame, app, chunks[0]);
     // chunks[1] is the blank separator — intentionally left empty
@@ -669,6 +678,16 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         render_input(frame, app, chunks[3], prompt_focused);
     }
     app.last_input_area.set(chunks[3]);
+    app.agents_panel.last_area.set(agents_panel_area);
+    if agents_panel_area.height > 0 {
+        crate::agents_panel::render_agents_panel(
+            &agent_rows,
+            &app.agents_panel,
+            now,
+            agents_panel_area,
+            frame.buffer_mut(),
+        );
+    }
     if suggestions_height > 0 {
         render_prompt_suggestions(frame, app, chunks[4]);
     }
@@ -3007,6 +3026,17 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         if spans.is_empty() && app.is_streaming {
             spans.push(Span::styled(
                 "esc interrupt",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+
+        // A successful agent just left the agent panel: point at /tasks.
+        if app.agents_panel.tasks_hint_visible(chrono::Utc::now()) {
+            if !spans.is_empty() {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(
+                crate::agents_panel::TASKS_HINT,
                 Style::default().fg(Color::DarkGray),
             ));
         }

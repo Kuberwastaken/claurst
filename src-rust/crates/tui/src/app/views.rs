@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::agents_view::{AgentInfo, AgentStatus};
 use crate::export_dialog::ExportFormat;
 use crate::mcp_view::{McpServerView, McpToolView, McpViewStatus};
 use super::App;
@@ -260,29 +259,11 @@ impl App {
     pub(super) fn open_agents_menu(&mut self) {
         let root = self.project_root();
         self.agents_menu.open(&root);
-        self.agents_menu.active_agents = self
-            .agent_status
-            .iter()
-            .enumerate()
-            .map(|(idx, (name, status))| AgentInfo {
-                id: format!("agent-{}", idx + 1),
-                name: name.clone(),
-                status: match status.as_str() {
-                    "running" => AgentStatus::Running,
-                    "waiting" | "waiting_for_tool" => AgentStatus::WaitingForTool,
-                    "complete" | "completed" | "done" => AgentStatus::Complete,
-                    "failed" | "error" => AgentStatus::Failed,
-                    _ => AgentStatus::Idle,
-                },
-                current_tool: None,
-                turns_completed: 0,
-                is_coordinator: false,
-                last_output: Some(status.clone()),
-                agent_role: crate::agents_view::AgentRole::Normal,
-                model_name: None,
-                cost_usd: 0.0,
-            })
-            .collect();
+        // "Active now" lists the live agent registry (kept fresh by
+        // `tick_agents_panel` while the menu stays open).
+        self.agents_menu.active_agents = crate::agents_panel::active_agent_infos(
+            &self.agents_panel.rows(chrono::Utc::now()),
+        );
     }
 
     pub fn attach_mcp_manager(&mut self, mcp_manager: Arc<claurst_mcp::McpManager>) {

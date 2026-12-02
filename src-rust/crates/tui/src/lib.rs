@@ -124,6 +124,8 @@ pub mod messages;
 pub mod transcript_turn;
 /// Agent definitions list and coordinator progress view.
 pub mod agents_view;
+/// Live agent panel under the prompt input.
+pub mod agents_panel;
 /// Stats dialog with token usage and cost charts.
 pub mod stats_dialog;
 /// MCP server management UI.
@@ -714,16 +716,28 @@ mod tests {
 
     #[test]
     fn test_agents_slash_command_populates_active_agents() {
+        use claurst_core::agent_registry::{
+            AgentKind, AgentRegistry, AgentSpec, AgentStatus as LiveStatus,
+        };
         let mut app = make_app();
-        app.agent_status = vec![
-            ("Mendel".to_string(), "running".to_string()),
-            ("Aristotle".to_string(), "waiting".to_string()),
-            ("Plato".to_string(), "done".to_string()),
-        ];
+        // "Active now" reads the live agent registry (real ids, live state).
+        let registry = Arc::new(AgentRegistry::default());
+        let start = chrono::Utc::now() - chrono::Duration::seconds(5);
+        for (i, name) in ["Mendel", "Aristotle", "Plato"].iter().enumerate() {
+            registry.register_at(
+                AgentSpec::new(format!("id-{name}"), *name, AgentKind::Background),
+                CostTracker::new(),
+                start + chrono::Duration::milliseconds(i as i64),
+            );
+        }
+        registry.update("id-Aristotle", |e| e.status = LiveStatus::Waiting);
+        registry.finish("id-Plato", LiveStatus::Done, None);
+        app.agents_panel = crate::agents_panel::AgentsPanelState::with_registry(registry);
 
         assert!(app.intercept_slash_command("agents"));
         assert!(app.agents_menu.visible);
         assert_eq!(app.agents_menu.active_agents.len(), 3);
+        assert_eq!(app.agents_menu.active_agents[0].id, "id-Mendel");
         assert_eq!(app.agents_menu.active_agents[0].status, AgentStatus::Running);
         assert_eq!(
             app.agents_menu.active_agents[1].status,

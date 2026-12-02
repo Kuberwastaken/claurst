@@ -192,7 +192,8 @@ pub struct App {
     /// Set by `cycle_agent_mode` so the main loop can update the query config
     /// and tool list to match the newly-selected agent.
     pub agent_mode_changed: bool,
-    pub agent_status: Vec<(String, String)>,
+    /// Live agent panel under the prompt (rows come from the agent registry).
+    pub agents_panel: crate::agents_panel::AgentsPanelState,
     pub history_search: Option<HistorySearch>,
     pub keybindings: KeybindingResolver,
 
@@ -733,7 +734,7 @@ impl App {
             agent_mode: None,
             agent_mode_changed: false,
             accent_color: ACCENT_BUILD,
-            agent_status: Vec::new(),
+            agents_panel: crate::agents_panel::AgentsPanelState::new(),
             history_search: None,
             keybindings: KeybindingResolver::new(&user_keybindings),
             cursor_pos: 0,

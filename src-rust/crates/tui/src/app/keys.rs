@@ -1123,6 +1123,12 @@ impl App {
             return false;
         }
 
+        // Live agent panel: Down from an empty prompt focuses it; while
+        // focused it takes Up/Down/Enter/x/Esc (see agents_panel.rs).
+        if self.handle_agents_panel_key(key) {
+            return false;
+        }
+
         // Notification dismiss
         if key.code == KeyCode::Esc && !self.notifications.is_empty() {
             self.notifications.dismiss_current();
