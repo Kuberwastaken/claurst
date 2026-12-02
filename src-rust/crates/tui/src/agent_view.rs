@@ -14,6 +14,8 @@
 //! - `/compact`, `/clear` and `/rewind` act on the main session, so they ask
 //!   for confirmation (Enter again runs them); `/model` and `/fast` are not
 //!   available here. Other slash commands run on the main session as usual.
+//!   A `!command` line is sent to the agent as text (the main session's
+//!   `!` shell shortcut is not run from an agent's view).
 //!
 //! The panel's own keys live in `agents_panel.rs` (Enter opens this view,
 //! `x` stops / dismisses); this module also holds the "stop all background
@@ -53,6 +55,21 @@ pub struct AgentViewState {
     /// A main-session command typed here and waiting for its confirming
     /// Enter (the exact prompt text).
     pub pending_main_command: Option<String>,
+}
+
+impl AgentViewState {
+    /// A main-session message arrived while this view is open: account for
+    /// it in the main conversation's saved scroll position (followed at the
+    /// bottom, or one more "new message" while scrolled up) instead of the
+    /// view's own scroll state.
+    pub(crate) fn note_main_message(&mut self) {
+        let (offset, auto, new) = &mut self.saved_scroll;
+        if *auto {
+            *offset = 0;
+        } else {
+            *new = new.saturating_add(1);
+        }
+    }
 }
 
 /// The slash command a prompt would run: the selected suggestion's when one
@@ -125,20 +142,27 @@ impl App {
         }
     }
 
+    /// The prompt text Enter would submit: the selected slash-command
+    /// suggestion when one is selected (as on submit), else the prompt.
+    fn effective_prompt_text(&self) -> String {
+        if !self.prompt_input.text.trim_start().starts_with('/') {
+            return self.prompt_input.text.clone();
+        }
+        self.prompt_input
+            .suggestion_index
+            .and_then(|i| self.prompt_input.suggestions.get(i))
+            .filter(|s| s.source == TypeaheadSource::SlashCommand)
+            .map(|s| s.text.clone())
+            .unwrap_or_else(|| self.prompt_input.text.clone())
+    }
+
     /// The slash command the prompt would run on Enter (the selected
     /// slash-command suggestion wins, as on submit).
     fn prompt_command(&self) -> Option<String> {
         if !self.prompt_input.text.trim_start().starts_with('/') {
             return None;
         }
-        let selected = self
-            .prompt_input
-            .suggestion_index
-            .and_then(|i| self.prompt_input.suggestions.get(i))
-            .filter(|s| s.source == TypeaheadSource::SlashCommand)
-            .map(|s| s.text.clone());
-        let text = selected.unwrap_or_else(|| self.prompt_input.text.clone());
-        command_name(&text).map(str::to_string)
+        command_name(&self.effective_prompt_text()).map(str::to_string)
     }
 
     /// `true` while the open view handles a plain Enter itself (sending to
@@ -153,10 +177,11 @@ impl App {
         let Some(command) = self.prompt_command() else {
             return true;
         };
-        let suggestion_selected = self.prompt_input.suggestion_index.is_some();
         if CONFIRMED_COMMANDS.contains(&command.as_str()) {
-            let confirmed = !suggestion_selected
-                && view.pending_main_command.as_deref() == Some(self.prompt_input.text.as_str());
+            // The confirming Enter: the command that would run (the selected
+            // suggestion, if one is still selected) is the one held.
+            let confirmed = view.pending_main_command.as_deref()
+                == Some(self.effective_prompt_text().as_str());
             return !confirmed;
         }
         BLOCKED_COMMANDS.contains(&command.as_str())
@@ -356,14 +381,15 @@ impl App {
     /// background (it keeps running; the turn continues). Returns the jobs
     /// moved.
     pub fn move_foreground_to_background(&mut self) -> Vec<String> {
+        // Ctrl+B is always consumed (it never types a "b"): with nothing in
+        // the foreground it only says so.
         let moved = claurst_core::foreground_jobs::global_foreground_jobs().background_all();
-        if !moved.is_empty() {
-            self.push_notification(
-                NotificationKind::Info,
-                format!("Moved to the background: {}", moved.join(", ")),
-                Some(NOTICE_SECS),
-            );
-        }
+        let message = if moved.is_empty() {
+            "Nothing is running in the foreground.".to_string()
+        } else {
+            format!("Moved to the background: {}", moved.join(", "))
+        };
+        self.push_notification(NotificationKind::Info, message, Some(NOTICE_SECS));
         moved
     }
 
@@ -756,11 +782,13 @@ mod tests {
             .message
             .contains("agent: tui ctrl-b test"));
         drop(guard);
-        // Nothing in the foreground: Ctrl+B does nothing.
-        let before = app.notifications.current().map(|n| n.message.clone());
-        app.notifications.dismiss_current();
+        // Nothing in the foreground: Ctrl+B says so (and types nothing).
         app.handle_key_event(key_with(KeyCode::Char('b'), KeyModifiers::CONTROL));
-        assert!(app.notifications.current().is_none(), "{before:?}");
+        assert_eq!(
+            app.notifications.current().unwrap().message,
+            "Nothing is running in the foreground."
+        );
+        assert!(app.prompt_input.text.is_empty());
     }
 
     /// A tool context for a resumable agent whose model never answers (a
@@ -986,6 +1014,132 @@ mod tests {
         assert_eq!(r.get("now-1").unwrap().status, AgentStatus::Running, "kept running");
         r.cancel("now-1");
         wait_until("idle", || !session.is_running()).await;
+    }
+
+    /// I1: Ctrl+B on an idle prompt is consumed: no "b" is typed (it used
+    /// to fall through to text entry when nothing was in the foreground).
+    #[test]
+    fn ctrl_b_on_an_idle_prompt_types_nothing() {
+        let mut app = app_with(registry());
+        app.handle_key_event(key_with(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.prompt_input.text, "", "no stray b");
+        app.set_prompt_text("draft".into());
+        app.handle_key_event(key_with(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.prompt_input.text, "draft", "the draft is untouched");
+        // Vim normal mode: no `b` motion either (the cursor stays).
+        app.prompt_input.vim_enabled = true;
+        app.prompt_input.vim_mode = crate::prompt_input::VimMode::Normal;
+        let cursor = app.prompt_input.cursor;
+        app.handle_key_event(key_with(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.prompt_input.cursor, cursor);
+        assert_eq!(app.prompt_input.text, "draft");
+    }
+
+    /// M5: the view does not rebuild the agent's transcript every frame: an
+    /// unchanged (finished) transcript is built once; a change rebuilds it.
+    #[test]
+    fn the_agent_view_body_is_cached_between_frames() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "c1", "cached agent", AgentKind::Background);
+        feed(
+            session.transcript(),
+            vec![QueryEvent::MessageCommitted(Message::assistant("a reply"))],
+        );
+        open_first_row(&mut app);
+        let builds = || crate::render::AGENT_VIEW_BUILDS.with(|n| n.get());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let before = builds();
+        for _ in 0..5 {
+            app.frame_count += 1;
+            terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        }
+        assert_eq!(builds() - before, 1, "five frames, one build");
+        feed(session.transcript(), vec![QueryEvent::MessageCommitted(Message::assistant("another"))]);
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        assert_eq!(builds() - before, 2, "a change rebuilds");
+        let screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("another"), "{screen}");
+        // The transcript is not locked while the frame renders: the
+        // forwarder side can take it right after (no lock held by render).
+        assert!(session.transcript().lock().messages.len() >= 3);
+    }
+
+    /// Review "cannot verify" 3: the confirming Enter for /compact works
+    /// while a slash suggestion is still selected.
+    #[test]
+    fn compact_confirmation_works_with_a_suggestion_selected() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        agent(&r, "s1", "helper", AgentKind::Background);
+        open_first_row(&mut app);
+        app.set_prompt_text("/compact".into());
+        let select_compact = |app: &mut App| {
+            let index = app
+                .prompt_input
+                .suggestions
+                .iter()
+                .position(|s| s.text == "/compact")
+                .expect("a /compact suggestion");
+            app.prompt_input.suggestion_index = Some(index);
+        };
+        select_compact(&mut app);
+        assert!(app.agent_view_owns_enter(), "first Enter asks for confirmation");
+        app.handle_key_event(key(KeyCode::Enter));
+        assert_eq!(app.agent_view.as_ref().unwrap().pending_main_command.as_deref(), Some("/compact"));
+        // The popup is still open with /compact selected.
+        if !app.prompt_input.suggestions.is_empty() {
+            select_compact(&mut app);
+        }
+        assert!(
+            !app.agent_view_owns_enter(),
+            "the confirming Enter goes to the main session even with the suggestion selected"
+        );
+    }
+
+    /// Review "cannot verify" 4: main-session messages arriving while the
+    /// agent view is open do not touch the view's scroll state; the main
+    /// conversation's saved position counts them.
+    #[test]
+    fn main_messages_do_not_disturb_the_agent_view_scroll() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        agent(&r, "v1", "viewed", AgentKind::Background);
+        // The main conversation was scrolled up before opening the view.
+        app.auto_scroll = false;
+        app.scroll_offset = 5;
+        app.new_messages_while_scrolled = 0;
+        open_first_row(&mut app);
+        assert!(app.auto_scroll, "the view starts at the bottom");
+        // The user scrolls the agent view up a little.
+        app.auto_scroll = false;
+        app.scroll_offset = 2;
+        app.push_message(Message::user("main prompt"));
+        app.push_message(Message::assistant("main answer"));
+        assert_eq!(app.scroll_offset, 2, "the view's scroll is untouched");
+        assert_eq!(app.new_messages_while_scrolled, 0, "no pill in the agent view");
+        app.close_agent_view();
+        assert_eq!(app.scroll_offset, 5, "main position restored");
+        assert!(!app.auto_scroll);
+        assert_eq!(app.new_messages_while_scrolled, 2, "main counted its new messages");
+    }
+
+    /// M7: a running agent with input queued shows the waiting state.
+    #[test]
+    fn a_waiting_agent_row_says_input_is_queued() {
+        let r = registry();
+        let app = app_with(r.clone());
+        r.register(AgentSpec::new("w1", "waiter", AgentKind::Background), CostTracker::new());
+        r.set_status("w1", AgentStatus::Waiting);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let panel = app.agents_panel.last_area.get();
+        let lines = buffer_lines(terminal.backend().buffer());
+        assert!(
+            lines[panel.y as usize].contains("◐ waiter  waiting: input queued"),
+            "{:?}",
+            lines[panel.y as usize]
+        );
     }
 
     #[test]

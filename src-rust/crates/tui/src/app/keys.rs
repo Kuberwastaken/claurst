@@ -2151,11 +2151,6 @@ impl App {
             // Idle Esc keeps its other meanings (vim, transcript focus). There
             // is no backtrack picker, so Esc-Esc on an idle prompt does nothing.
             "cancelTurn" => self.turn_running(),
-            // Ctrl+B only means something while the main turn waits on a
-            // foreground agent or command.
-            "runInBackground" => {
-                claurst_core::foreground_jobs::global_foreground_jobs().is_busy()
-            }
             // Entering kb selection needs rendered transcript content to
             // select in; keep the key's ordinary meaning when the pane is
             // empty (welcome screen) or a turn is streaming. The selectable

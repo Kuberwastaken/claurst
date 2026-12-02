@@ -94,6 +94,13 @@ impl App {
     /// Called whenever a new message is appended to `messages`.
     /// Manages the auto-scroll / new-message-counter state.
     pub(super) fn on_new_message(&mut self) {
+        // While an agent's view is open the pane shows that agent: a main
+        // message must not move the view's scroll or show a "new messages"
+        // pill there; the main conversation's saved position takes it.
+        if let Some(view) = self.agent_view.as_mut() {
+            view.note_main_message();
+            return;
+        }
         if self.auto_scroll {
             // Auto-scroll: keep offset at 0 so render shows the bottom.
             self.scroll_offset = 0;

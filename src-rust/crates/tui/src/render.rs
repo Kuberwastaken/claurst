@@ -1553,60 +1553,43 @@ fn render_agent_transcript(
     render_transcript_lines(frame, app, area, items, false);
 }
 
-/// Lines of the agent view (see [`render_agent_transcript`]).
-fn agent_transcript_items(
+/// What the agent view's cached body depends on.
+#[derive(Clone, PartialEq)]
+struct AgentViewCacheKey {
+    agent_id: String,
+    version: u64,
+    width: u16,
+    expanded: usize,
+    accent: Color,
+    anim: u64,
+}
+
+struct AgentViewCache {
+    key: AgentViewCacheKey,
+    items: Vec<RenderedLineItem>,
+    dropped_turns: usize,
+    dropped_steps: usize,
+    status: Option<String>,
+}
+
+thread_local! {
+    static AGENT_VIEW_CACHE: std::cell::RefCell<Option<AgentViewCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Body rebuilds of the agent view (tests check the cache with it).
+    pub(crate) static AGENT_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The agent's conversation, built from a copy of its transcript.
+fn agent_transcript_body(
     app: &App,
-    view: &crate::agent_view::AgentViewState,
+    state: &claurst_query::TranscriptState,
     width: u16,
 ) -> Vec<RenderedLineItem> {
     use claurst_query::{NoteKind, ToolCallStatus};
-    let entry = app.agents_panel.registry().get(&view.agent_id);
-    let dim = Style::default().fg(Color::DarkGray);
-    let mut items = Vec::new();
-
-    // Header: whose conversation this is and how it stands.
-    let name = crate::agents_panel::one_line(&view.name);
-    let state_text = match &entry {
-        Some(e) if e.status.is_terminal() => e.status.to_string(),
-        Some(e) => format!("{} \u{00b7} {}", e.status.label(), e.activity),
-        None => "no longer listed".to_string(),
-    };
-    push_rendered_items(
-        &mut items,
-        vec![Line::from(vec![
-            Span::styled("  agent ", dim),
-            Span::styled(
-                name,
-                Style::default().fg(app.accent_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("  {}", crate::agents_panel::one_line(&state_text)), dim),
-            Span::styled(
-                "   esc interrupts its turn \u{00b7} esc / \u{2190} goes back",
-                dim,
-            ),
-        ])],
-        None,
-        false,
-    );
-
-    let transcript = view.session.transcript().clone();
-    let state = transcript.lock();
-    if state.dropped_turns > 0 {
-        push_rendered_items(
-            &mut items,
-            vec![Line::from(Span::styled(
-                format!(
-                    "  \u{2026} {} earlier turn{} not kept",
-                    state.dropped_turns,
-                    if state.dropped_turns == 1 { "" } else { "s" }
-                ),
-                dim,
-            ))],
-            None,
-            false,
-        );
-    }
-    push_blank_item(&mut items);
     let tool_blocks: Vec<ToolUseBlock> = state
         .tool_calls
         .iter()
@@ -1644,19 +1627,125 @@ fn agent_transcript_items(
         turn_metadata: &[],
         system_annotations: &annotations,
     };
-    items.extend(build_view_items(app, &conversation, width));
-    if let Some(status) = state.status.as_deref().filter(|_| state.running) {
+    build_view_items(app, &conversation, width)
+}
+
+/// Lines of the agent view (see [`render_agent_transcript`]).
+fn agent_transcript_items(
+    app: &App,
+    view: &crate::agent_view::AgentViewState,
+    width: u16,
+) -> Vec<RenderedLineItem> {
+    let entry = app.agents_panel.registry().get(&view.agent_id);
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut items = Vec::new();
+
+    // Header: whose conversation this is and how it stands.
+    let name = crate::agents_panel::one_line(&view.name);
+    let state_text = match &entry {
+        Some(e) if e.status.is_terminal() => e.status.to_string(),
+        Some(e) => format!("{} \u{00b7} {}", e.status.label(), e.activity),
+        None => "no longer listed".to_string(),
+    };
+    push_rendered_items(
+        &mut items,
+        vec![Line::from(vec![
+            Span::styled("  agent ", dim),
+            Span::styled(
+                name,
+                Style::default().fg(app.accent_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {}", crate::agents_panel::one_line(&state_text)), dim),
+            Span::styled(
+                "   esc interrupts its turn \u{00b7} esc / \u{2190} goes back",
+                dim,
+            ),
+        ])],
+        None,
+        false,
+    );
+
+    // The body (the agent's conversation) is rebuilt only when the
+    // transcript changed (its version), the width or the expanded thinking
+    // blocks changed, or, while the agent runs, for the next animation step.
+    // The transcript lock is held only to copy the state, never while
+    // rendering, so the agent's event forwarder is not held up.
+    let transcript = view.session.transcript().clone();
+    let running = transcript.lock().running;
+    let key = AgentViewCacheKey {
+        agent_id: view.agent_id.clone(),
+        version: transcript.version(),
+        width,
+        expanded: app.thinking_expanded.len(),
+        accent: app.accent_color,
+        anim: if running { app.frame_count / 2 } else { 0 },
+    };
+    let cached = AGENT_VIEW_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|c| c.key == key)
+            .map(|c| (c.items.clone(), c.dropped_turns, c.dropped_steps, c.status.clone()))
+    });
+    let (body, dropped_turns, dropped_steps, status) = match cached {
+        Some(hit) => hit,
+        None => {
+            let snapshot = transcript.lock().clone();
+            let body = agent_transcript_body(app, &snapshot, width);
+            #[cfg(test)]
+            AGENT_VIEW_BUILDS.with(|n| n.set(n.get() + 1));
+            let status = snapshot.status.clone().filter(|_| snapshot.running);
+            AGENT_VIEW_CACHE.with(|cache| {
+                *cache.borrow_mut() = Some(AgentViewCache {
+                    key,
+                    items: body.clone(),
+                    dropped_turns: snapshot.dropped_turns,
+                    dropped_steps: snapshot.dropped_steps,
+                    status: status.clone(),
+                });
+            });
+            (body, snapshot.dropped_turns, snapshot.dropped_steps, status)
+        }
+    };
+    let mut markers = Vec::new();
+    if dropped_turns > 0 {
+        markers.push(format!(
+            "  \u{2026} {} earlier turn{} not kept",
+            dropped_turns,
+            if dropped_turns == 1 { "" } else { "s" }
+        ));
+    }
+    if dropped_steps > 0 {
+        markers.push(format!(
+            "  \u{2026} {} earlier step{} not kept",
+            dropped_steps,
+            if dropped_steps == 1 { "" } else { "s" }
+        ));
+    }
+    if !markers.is_empty() {
+        push_rendered_items(
+            &mut items,
+            markers
+                .into_iter()
+                .map(|m| Line::from(Span::styled(m, dim)))
+                .collect(),
+            None,
+            false,
+        );
+    }
+    push_blank_item(&mut items);
+    items.extend(body);
+    if let Some(status) = status {
         push_rendered_items(
             &mut items,
             vec![Line::from(Span::styled(
-                format!("  {}", crate::agents_panel::one_line(status)),
+                format!("  {}", crate::agents_panel::one_line(&status)),
                 dim,
             ))],
             None,
             false,
         );
     }
-    drop(state);
 
     // Messages typed to the agent and not delivered yet: grey, in order.
     let pending = view.session.pending_messages();
