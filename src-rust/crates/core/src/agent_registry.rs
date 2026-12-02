@@ -187,15 +187,68 @@ impl AgentUsage {
 /// A type-erased shared handle stored on an entry (see [`AgentHandles`]).
 pub type AgentHandle = Arc<dyn Any + Send + Sync>;
 
+/// The answer of an agent that a model message resumed (see
+/// [`MessageOrigin::reply`]).
+#[derive(Debug, Clone)]
+pub struct AgentReply {
+    pub agent_id: String,
+    pub name: String,
+    /// How the resumed run ended.
+    pub status: AgentStatus,
+    /// Its final text.
+    pub text: String,
+}
+
+/// Receives the answer of an agent resumed by a model message, when that
+/// resumed run ends.
+pub type ReplySink = Arc<dyn Fn(&AgentReply) + Send + Sync>;
+
+/// Who sent a model-side message (SendMessage) and where the answer goes if
+/// the message resumes the agent.
+#[derive(Clone, Default)]
+pub struct MessageOrigin {
+    /// The sending agent; `None`: the main session.
+    pub sender_id: Option<String>,
+    /// Called with the resumed run's answer (a completion notice to the
+    /// main model, or a message into the sending agent's queue).
+    pub reply: Option<ReplySink>,
+}
+
+/// How a message was delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The agent is running: it gets the message after its current tool
+    /// calls.
+    Queued,
+    /// The agent waits for an executor slot: it gets the message in its
+    /// first request once it starts.
+    QueuedForSlot,
+    /// The agent had finished: it was resumed with its history and the
+    /// message.
+    Resumed,
+    /// Resumed, but all executor slots are taken: it waits for one first.
+    ResumedWaitingForSlot,
+    /// The agent is being stopped: it resumes with the message once it has
+    /// stopped.
+    AfterStop,
+}
+
+impl SendOutcome {
+    /// `true` when the message (re)starts a finished agent.
+    pub fn resumes(self) -> bool {
+        matches!(self, Self::Resumed | Self::ResumedWaitingForSlot | Self::AfterStop)
+    }
+}
+
 /// Delivers a message to one agent: the same delivery the user's messages
 /// get (queued after its current tool calls, or resuming it with its
 /// history once it finished). Implemented by the query crate's agent
 /// session and attached to the entry, so tools (the model-side
 /// SendMessage) can reach agents without depending on the query crate.
 pub trait AgentMessenger: Send + Sync {
-    /// Send `text` to the agent. `Ok` describes how it was delivered;
-    /// `Err` says why nothing was sent.
-    fn send_message(&self, text: &str) -> Result<String, String>;
+    /// Send `text` to the agent on behalf of `origin`. `Ok` says how it was
+    /// delivered; `Err` says why nothing was sent.
+    fn send_message(&self, text: &str, origin: MessageOrigin) -> Result<SendOutcome, String>;
 
     /// About how many bytes the agent's kept conversation holds (its model
     /// history and transcript); used to bound the history of agents that
@@ -1499,8 +1552,8 @@ mod tests {
     fn history_handles_are_bounded_by_bytes() {
         struct Sized(usize);
         impl AgentMessenger for Sized {
-            fn send_message(&self, _text: &str) -> Result<String, String> {
-                Ok(String::new())
+            fn send_message(&self, _text: &str, _origin: MessageOrigin) -> Result<SendOutcome, String> {
+                Ok(SendOutcome::Queued)
             }
             fn retained_bytes(&self) -> usize {
                 self.0
@@ -1539,11 +1592,11 @@ mod tests {
     fn messenger_slot_delivers_and_is_settable_after_end() {
         struct Echo;
         impl AgentMessenger for Echo {
-            fn send_message(&self, text: &str) -> Result<String, String> {
+            fn send_message(&self, text: &str, _origin: MessageOrigin) -> Result<SendOutcome, String> {
                 if text.is_empty() {
                     Err("empty".into())
                 } else {
-                    Ok(format!("got {text}"))
+                    Ok(SendOutcome::Queued)
                 }
             }
         }
@@ -1553,8 +1606,9 @@ mod tests {
         r.finish_at("a", AgentStatus::Done, None, t0());
         assert!(r.set_messenger("a", Arc::new(Echo)));
         let m = r.messenger("a").unwrap();
-        assert_eq!(m.send_message("hi"), Ok("got hi".to_string()));
-        assert!(m.send_message("").is_err());
+        assert_eq!(m.send_message("hi", MessageOrigin::default()), Ok(SendOutcome::Queued));
+        assert!(m.send_message("", MessageOrigin::default()).is_err());
+        assert!(SendOutcome::AfterStop.resumes() && !SendOutcome::QueuedForSlot.resumes());
         assert!(!r.set_messenger("missing", Arc::new(Echo)));
         assert!(format!("{:?}", r.get("a").unwrap().handles).contains("messenger: true"));
     }

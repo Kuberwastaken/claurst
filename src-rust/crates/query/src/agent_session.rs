@@ -39,8 +39,8 @@ use crate::{
 };
 use claurst_api::AnthropicClient;
 use claurst_core::agent_registry::{
-    scope_agent, AgentKind, AgentMessenger, AgentRegistry, AgentSpec, AgentStatus,
-    MESSAGED_RETENTION,
+    scope_agent, AgentKind, AgentMessenger, AgentRegistry, AgentReply, AgentSpec, AgentStatus,
+    MessageOrigin, ReplySink, SendOutcome, MESSAGED_RETENTION,
 };
 use claurst_core::cost::CostTracker;
 use claurst_core::types::Message;
@@ -121,6 +121,10 @@ struct SessionState {
     /// parent cancel while it was ending): its end lands later, so a resume
     /// must take the still-running entry over (`adopt_with_cancel_token`).
     dropped_unfinished: bool,
+    /// Where the answer of the next resumed run goes: the senders of model
+    /// messages that resumed this agent (SendMessage). Taken when that run
+    /// ends.
+    reply_sinks: Vec<ReplySink>,
 }
 
 /// A run that has been marked started ([`AgentSession::begin_run`]): from
@@ -150,6 +154,9 @@ pub struct AgentSession {
     /// agent's runs must wait for, first run and resumes alike; `None`: no
     /// limit applies to it.
     slot_limit: Mutex<Option<u32>>,
+    /// Size of the model history in bytes, measured by the run itself when
+    /// it ends (off the TUI thread), for the bounded `/tasks` history.
+    history_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl AgentSession {
@@ -175,6 +182,7 @@ impl AgentSession {
             state: Mutex::new(SessionState::default()),
             history: tokio::sync::Mutex::new(vec![Message::user(prompt)]),
             slot_limit: Mutex::new(None),
+            history_bytes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -285,6 +293,18 @@ impl AgentSession {
     /// Send `text` to the agent (see [`Delivery`]). Messaging an agent also
     /// keeps its entry visible longer once it ends.
     pub fn deliver(self: &Arc<Self>, text: &str, mode: DeliveryMode) -> Delivery {
+        self.deliver_with_reply(text, mode, None)
+    }
+
+    /// [`Self::deliver`] for a model message: when it resumes the agent
+    /// (directly, or after a stop in progress), `reply` receives the
+    /// resumed run's answer when that run ends.
+    pub fn deliver_with_reply(
+        self: &Arc<Self>,
+        text: &str,
+        mode: DeliveryMode,
+        reply: Option<ReplySink>,
+    ) -> Delivery {
         let mut state = self.state.lock();
         if state.running {
             self.registry.extend_retention(self.id(), MESSAGED_RETENTION);
@@ -292,6 +312,7 @@ impl AgentSession {
                 // Being stopped: the queue is dropped when the run ends, so
                 // keep this message for the resume that follows.
                 state.after_stop.push(text.to_string());
+                state.reply_sinks.extend(reply);
                 return Delivery::AfterStop;
             }
             self.queue.push(
@@ -332,9 +353,17 @@ impl AgentSession {
         state.running = true;
         state.agent_token = Some(token.clone());
         state.dropped_unfinished = false;
+        state.reply_sinks.extend(reply);
         drop(state);
         runtime.spawn(self.clone().resume_run(context, token));
         Delivery::Resumed
+    }
+
+    /// `true` when a run of this agent would have to wait for an executor
+    /// slot now.
+    pub fn waits_for_slot(&self) -> bool {
+        let limit = *self.slot_limit.lock();
+        !crate::agent_tool::executor_slot_free(limit)
     }
 
     /// Make the registry entry running again with a new stop token, in one
@@ -505,6 +534,15 @@ impl AgentSession {
     /// resume; if anything is waiting, start the resume now (still
     /// "running", so no second resume can start); else idle.
     fn end_run(self: &Arc<Self>, stopped: bool) {
+        // The history is free now (the loop released it): measure it here,
+        // in the run's task, so the TUI never serializes it.
+        if let Ok(messages) = self.history.try_lock() {
+            let bytes: usize = messages
+                .iter()
+                .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
+                .sum();
+            self.history_bytes.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut state = self.state.lock();
         state.turn_token = None;
         state.agent_token = None;
@@ -606,11 +644,34 @@ impl AgentSession {
             self.attach();
         }
         let id = self.id().to_string();
+        // Resumed by a model message: the answer must be readable, so an
+        // agent that was sync (no monitor entry) gets one now.
+        let model_resume = !self.state.lock().reply_sinks.is_empty();
+        let tasks = claurst_core::tasks::global_registry();
+        if model_resume && tasks.get(&id).is_none() {
+            let mut task = claurst_core::tasks::BackgroundTask::new(format!("subagent: {}", self.name()));
+            task.id = id.clone();
+            task.cancel_token = Some(token.clone());
+            let _ = tasks.register(task);
+        }
         let outcome =
             scope_agent(id.clone(), self.clone().run_to_end(context, run, token)).await;
         // A background agent's monitor entry gets the new result and status.
-        if claurst_core::tasks::global_registry().get(&id).is_some() {
+        if tasks.get(&id).is_some() {
             crate::agent_tool::report_background_completion(&id, self.name(), &outcome, None);
+        }
+        // The answer goes back to whoever resumed the agent by a message.
+        let sinks = std::mem::take(&mut self.state.lock().reply_sinks);
+        if !sinks.is_empty() {
+            let reply = AgentReply {
+                agent_id: id,
+                name: self.name().to_string(),
+                status: status_for_outcome(&outcome),
+                text: crate::agent_tool::format_outcome(&outcome),
+            };
+            for sink in sinks {
+                sink(&reply);
+            }
         }
     }
 }
@@ -621,38 +682,28 @@ impl AgentSession {
 struct SessionMessenger(Arc<AgentSession>);
 
 impl AgentMessenger for SessionMessenger {
-    fn send_message(&self, text: &str) -> Result<String, String> {
-        let name = self.0.name().to_string();
-        match self.0.deliver(text, DeliveryMode::Queued) {
-            Delivery::Queued | Delivery::SentNow => Ok(format!(
-                "Delivered to {name}: it gets the message after its current tool calls."
-            )),
-            Delivery::Resumed => Ok(format!(
-                "{name} had finished; it was resumed with its full history and the message."
-            )),
-            Delivery::AfterStop => Ok(format!(
-                "{name} is being stopped; it will resume with the message once it has stopped."
-            )),
+    fn send_message(&self, text: &str, origin: MessageOrigin) -> Result<SendOutcome, String> {
+        let queued_for_slot = self
+            .0
+            .registry
+            .get(self.0.id())
+            .is_some_and(|e| matches!(e.activity, claurst_core::agent_registry::AgentActivity::QueuedForSlot { .. }));
+        let waits_for_slot = self.0.waits_for_slot();
+        match self.0.deliver_with_reply(text, DeliveryMode::Queued, origin.reply) {
+            Delivery::Queued | Delivery::SentNow if queued_for_slot => Ok(SendOutcome::QueuedForSlot),
+            Delivery::Queued | Delivery::SentNow => Ok(SendOutcome::Queued),
+            Delivery::Resumed if waits_for_slot => Ok(SendOutcome::ResumedWaitingForSlot),
+            Delivery::Resumed => Ok(SendOutcome::Resumed),
+            Delivery::AfterStop => Ok(SendOutcome::AfterStop),
             Delivery::Refused(reason) => Err(reason),
         }
     }
 
-    /// The model history (as sent to the model) plus the display
-    /// transcript. A running agent's history is locked by its loop; it
-    /// counts as 0 then (this is only asked once the agent has ended).
+    /// The model history (measured by the run when it ended) plus the
+    /// display transcript. Cheap: nothing is serialized here.
     fn retained_bytes(&self) -> usize {
-        let history: usize = self
-            .0
-            .history
-            .try_lock()
-            .map(|messages| {
-                messages
-                    .iter()
-                    .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
-                    .sum()
-            })
-            .unwrap_or(0);
-        history + self.0.transcript.lock().bytes()
+        self.0.history_bytes.load(std::sync::atomic::Ordering::Relaxed)
+            + self.0.transcript.lock().bytes()
     }
 }
 

@@ -189,6 +189,14 @@ fn executor_slots(limit: u32) -> Arc<tokio::sync::Semaphore> {
     }
 }
 
+/// `true` when a run under `limit` would get an executor slot at once.
+pub(crate) fn executor_slot_free(limit: Option<u32>) -> bool {
+    match limit {
+        None => true,
+        Some(limit) => executor_slots(limit).available_permits() > 0,
+    }
+}
+
 /// The executor-slot limit that applies to a new sub-agent: managed-agents
 /// mode is on and the agent is started by the manager itself (the main
 /// session). Nested agents (started by an executor) and team members do not

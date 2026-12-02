@@ -1475,7 +1475,7 @@ async fn a_message_to_a_queued_executor_waits_for_its_slot() {
         .execute(json!({"to": "fr1 slot two", "message": "use the v3 schema"}), &ctx)
         .await;
     assert!(!sent.is_error, "{}", sent.content);
-    assert!(sent.content.contains("after its current tool calls"), "{}", sent.content);
+    assert!(sent.content.contains("waiting for an executor slot"), "the reply says it is queued for a slot: {}", sent.content);
     let session = session_of(&second);
     assert!(session.is_running(), "the queued run owns the session");
     assert_eq!(session.pending_messages().len(), 1);
@@ -1588,4 +1588,82 @@ async fn an_agent_moved_with_ctrl_b_survives_esc_on_the_main_turn() {
     let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap().unwrap();
     assert!(result.is_error && result.content.contains("cancelled"), "{}", result.content);
     assert_eq!(entry_named("fw sync linked").unwrap().status, AgentStatus::Stopped);
+}
+
+/// Final wave I1: a model message that resumes a finished agent gets the
+/// answer back: to the main model as a completion notice (a sync-origin
+/// agent gets a monitor entry so it can be read too), to a sending agent as
+/// a message in its queue. The reply says how the answer arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_of_a_model_resumed_agent_returns_to_the_sender() {
+    use claurst_core::agent_registry::{AgentMessenger, MessageOrigin, SendOutcome};
+    use claurst_tools::Tool as _;
+    let (address, _bodies) = serve_recorded(vec![
+        Step::Text("first answer"),
+        Step::Text("second answer: 42"),
+        Step::Text("third answer: 43"),
+    ])
+    .await;
+    let mut ctx = context_for(address);
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    ctx.completion_notifier = Some(claurst_tools::CompletionNotifier::new(move |msg| {
+        let _ = notice_tx.send(msg);
+    }));
+    // A sync agent (no monitor entry) runs to its end.
+    let result = crate::agent_tool::AgentTool.execute(agent_input("fw reply target", false), &ctx).await;
+    assert_eq!(result.content, "first answer");
+    let id = entry_named("fw reply target").unwrap().id;
+    assert!(claurst_core::tasks::global_registry().get(&id).is_none(), "sync: no monitor entry yet");
+
+    // The main session messages it.
+    let sent = claurst_tools::SendMessageTool
+        .execute(json!({"to": "fw reply target", "message": "what is the answer?"}), &ctx)
+        .await;
+    assert!(!sent.is_error, "{}", sent.content);
+    assert!(sent.content.contains("resumed") && sent.content.contains("sent to you automatically"), "{}", sent.content);
+    let notice = tokio::time::timeout(Duration::from_secs(20), notice_rx.recv()).await.unwrap().unwrap();
+    assert!(notice.contains("second answer: 42"), "{notice}");
+    assert!(notice.contains("reply_to=\"your SendMessage\""), "{notice}");
+    // Readable through the monitor too.
+    for _ in 0..200 {
+        if claurst_core::tasks::global_registry().get(&id).is_some_and(|t| !t.is_running()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let task = claurst_core::tasks::global_registry().get(&id).expect("a monitor entry for the resumed sync agent");
+    assert!(task.render_output().contains("second answer: 42"));
+
+    // An agent sends it the message: the answer goes into that agent's queue.
+    struct Inbox(parking_lot::Mutex<Vec<String>>);
+    impl AgentMessenger for Inbox {
+        fn send_message(&self, text: &str, _origin: MessageOrigin) -> Result<SendOutcome, String> {
+            self.0.lock().push(text.to_string());
+            Ok(SendOutcome::Queued)
+        }
+    }
+    let registry = global_agent_registry();
+    registry.register(
+        claurst_core::agent_registry::AgentSpec::new("fw-asker", "fw asker", AgentKind::Background),
+        claurst_core::cost::CostTracker::new(),
+    );
+    let inbox = Arc::new(Inbox(parking_lot::Mutex::new(Vec::new())));
+    registry.set_messenger("fw-asker", inbox.clone());
+    wait_for("fw reply target", |e| e.status.is_terminal()).await;
+    let sent = scope_agent(
+        "fw-asker".to_string(),
+        claurst_tools::SendMessageTool.execute(json!({"to": "fw reply target", "message": "and now?"}), &ctx),
+    )
+    .await;
+    assert!(!sent.is_error, "{}", sent.content);
+    assert!(sent.content.contains("delivered to you as a message"), "{}", sent.content);
+    for _ in 0..500 {
+        if !inbox.0.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let got = inbox.0.lock().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].starts_with("[Reply from fw reply target") && got[0].contains("third answer: 43"), "{got:?}");
 }

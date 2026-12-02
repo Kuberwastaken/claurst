@@ -17,11 +17,15 @@
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
-use claurst_core::agent_registry::{current_agent_id, global_agent_registry, AgentEntry, AgentRegistry};
+use claurst_core::agent_registry::{
+    current_agent_id, global_agent_registry, AgentEntry, AgentRegistry, AgentReply, MessageOrigin,
+    ReplySink, SendOutcome,
+};
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // In-process inbox (record of delivered messages)
@@ -71,16 +75,29 @@ pub const MODEL_RESUME_WINDOW: std::time::Duration = std::time::Duration::from_s
 static MODEL_RESUMES: Lazy<DashMap<String, std::collections::VecDeque<std::time::Instant>>> =
     Lazy::new(DashMap::new);
 
-/// Refuse a resume of `entry` by a model message when it was resumed that
-/// way [`MODEL_RESUME_LIMIT`] times within [`MODEL_RESUME_WINDOW`].
-fn check_model_resume(entry: &AgentEntry, now: std::time::Instant) -> Result<(), String> {
-    let mut resumes = MODEL_RESUMES.entry(entry.id.clone()).or_default();
+fn prune_resumes(resumes: &mut std::collections::VecDeque<std::time::Instant>, now: std::time::Instant) {
     while resumes
         .front()
-        .is_some_and(|at| now.duration_since(*at) > MODEL_RESUME_WINDOW)
+        .is_some_and(|at| now.saturating_duration_since(*at) > MODEL_RESUME_WINDOW)
     {
         resumes.pop_front();
     }
+}
+
+/// Reserve one model-caused resume of `entry`: check the limit and count it
+/// in one step (under the map's entry lock), so parallel messages cannot
+/// slip past it. Refused when it was resumed that way
+/// [`MODEL_RESUME_LIMIT`] times within [`MODEL_RESUME_WINDOW`]. A
+/// reservation that turns out not to be a resume is given back
+/// ([`release_model_resume`]).
+fn reserve_model_resume(entry: &AgentEntry, now: std::time::Instant) -> Result<(), String> {
+    // Forget agents with no resume left in the window (the map stays small).
+    MODEL_RESUMES.retain(|_, resumes| {
+        prune_resumes(resumes, now);
+        !resumes.is_empty()
+    });
+    let mut resumes = MODEL_RESUMES.entry(entry.id.clone()).or_default();
+    prune_resumes(&mut resumes, now);
     if resumes.len() >= MODEL_RESUME_LIMIT {
         return Err(format!(
             "{} (id {}) has finished and was already resumed by agent messages {} times in the last \
@@ -92,19 +109,130 @@ fn check_model_resume(entry: &AgentEntry, now: std::time::Instant) -> Result<(),
             MODEL_RESUME_WINDOW.as_secs() / 60
         ));
     }
+    resumes.push_back(now);
     Ok(())
 }
 
-fn note_model_resume(id: &str, now: std::time::Instant) {
-    MODEL_RESUMES.entry(id.to_string()).or_default().push_back(now);
+fn release_model_resume(id: &str, at: std::time::Instant) {
+    let empty = match MODEL_RESUMES.get_mut(id) {
+        Some(mut resumes) => {
+            if let Some(pos) = resumes.iter().rposition(|t| *t == at) {
+                resumes.remove(pos);
+            }
+            resumes.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        MODEL_RESUMES.remove_if(id, |_, resumes| resumes.is_empty());
+    }
 }
 
+/// Deliver a model message to `entry` through its messenger, with the
+/// resume limit: a message that would (re)start a finished or stopping
+/// agent counts against [`MODEL_RESUME_LIMIT`] (counted atomically, given
+/// back when it did not resume after all).
+pub fn deliver_model_message(
+    registry: &AgentRegistry,
+    entry: &AgentEntry,
+    body: &str,
+    origin: MessageOrigin,
+) -> Result<SendOutcome, String> {
+    let messenger = registry.messenger(&entry.id).ok_or_else(|| {
+        format!("{} (id {}) cannot receive messages (no live session).", entry.name, entry.id)
+    })?;
+    let current = registry.get_known(&entry.id);
+    let would_resume = current.as_ref().is_some_and(|e| e.status.is_terminal())
+        || registry
+            .cancel_token(&entry.id)
+            .is_some_and(|t| t.is_cancelled());
+    let at = std::time::Instant::now();
+    if would_resume {
+        reserve_model_resume(entry, at)?;
+    }
+    let outcome = messenger.send_message(body, origin);
+    if would_resume && !outcome.as_ref().is_ok_and(|o| o.resumes()) {
+        release_model_resume(&entry.id, at);
+    }
+    outcome
+}
+
+/// Where the answer goes when a model message resumes an agent: a
+/// completion notice to the main model (the sender is the main session,
+/// with completion wake-ups on), or a message into the sending agent's
+/// queue. `None` when nobody can receive it (wake-ups off).
+fn reply_sink(sender_id: Option<String>, ctx: &ToolContext) -> Option<ReplySink> {
+    match sender_id {
+        None => {
+            let notifier = ctx
+                .completion_notifier
+                .clone()
+                .filter(|_| ctx.config.subagent_completion_wakeups())?;
+            Some(Arc::new(move |reply: &AgentReply| {
+                let state = reply.status.to_string();
+                notifier.notify(crate::completion_notice(
+                    "subagent",
+                    &[
+                        ("id", reply.agent_id.as_str()),
+                        ("state", state.as_str()),
+                        ("description", reply.name.as_str()),
+                        ("reply_to", "your SendMessage"),
+                    ],
+                    &reply.text,
+                ));
+            }))
+        }
+        Some(sender) => Some(Arc::new(move |reply: &AgentReply| {
+            let registry = global_agent_registry();
+            let Some(target) = registry.get_known(&sender) else {
+                return;
+            };
+            let body = format!("[Reply from {} (id {})]\n{}", reply.name, reply.agent_id, reply.text);
+            let origin = MessageOrigin { sender_id: Some(reply.agent_id.clone()), reply: None };
+            if let Err(reason) = deliver_model_message(&registry, &target, &body, origin) {
+                tracing::warn!(agent_id = %sender, "reply not delivered: {reason}");
+            }
+        })),
+    }
+}
+
+/// What SendMessage tells the sender about a delivery, including how a
+/// resumed agent's answer will arrive.
+fn outcome_text(entry: &AgentEntry, outcome: SendOutcome, answer_route: &str) -> String {
+    let name = &entry.name;
+    match outcome {
+        SendOutcome::Queued => format!("Delivered to {name}: it gets the message after its current tool calls."),
+        SendOutcome::QueuedForSlot => format!(
+            "Queued for {name}, which is waiting for an executor slot: it gets the message in its first request once it starts."
+        ),
+        SendOutcome::Resumed => format!(
+            "{name} had finished; it was resumed with its full history and the message. {answer_route}"
+        ),
+        SendOutcome::ResumedWaitingForSlot => format!(
+            "{name} had finished; it was resumed and is queued (waiting for an executor slot) with the message. {answer_route}"
+        ),
+        SendOutcome::AfterStop => format!(
+            "{name} is being stopped; it will resume with the message once it has stopped. {answer_route}"
+        ),
+    }
+}
+
+/// Recipients kept in the inbox record before the ones the registry no
+/// longer knows are dropped.
+const INBOX_RECIPIENTS: usize = 64;
+
 fn record(msg: AgentMessage) {
-    let mut queue = INBOX.entry(msg.to.clone()).or_default();
-    queue.push(msg);
-    let excess = queue.len().saturating_sub(INBOX_LIMIT);
-    if excess > 0 {
-        queue.drain(..excess);
+    {
+        let mut queue = INBOX.entry(msg.to.clone()).or_default();
+        queue.push(msg);
+        let excess = queue.len().saturating_sub(INBOX_LIMIT);
+        if excess > 0 {
+            queue.drain(..excess);
+        }
+    }
+    if INBOX.len() > INBOX_RECIPIENTS {
+        let registry = global_agent_registry();
+        INBOX.retain(|id, _| registry.get_known(id).is_some());
     }
 }
 
@@ -273,30 +401,22 @@ impl Tool for SendMessageTool {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| preview_of(&params.message, 60));
 
+        let sink = reply_sink(sender_id.clone(), ctx);
+        let answer_route = match (&sender_id, &sink) {
+            (None, Some(_)) => "Its answer will be sent to you automatically when it is done; do not poll for it.".to_string(),
+            (Some(_), _) => "Its answer will be delivered to you as a message.".to_string(),
+            (None, None) => "Read its answer with monitor (action=output, task_id=<its id>) once it is done.".to_string(),
+        };
         let deliver = |entry: &AgentEntry| -> Result<String, String> {
-            let messenger = registry.messenger(&entry.id).ok_or_else(|| {
-                format!("{} (id {}) cannot receive messages (no live session).", entry.name, entry.id)
-            })?;
-            // A finished agent would be resumed: bounded per window.
-            let resumes = registry
-                .get_known(&entry.id)
-                .map(|e| e.status.is_terminal())
-                .unwrap_or(false);
-            let at = std::time::Instant::now();
-            if resumes {
-                check_model_resume(entry, at)?;
-            }
-            let outcome = messenger.send_message(&body)?;
-            if resumes && outcome.contains("was resumed") {
-                note_model_resume(&entry.id, at);
-            }
+            let origin = MessageOrigin { sender_id: sender_id.clone(), reply: sink.clone() };
+            let outcome = deliver_model_message(&registry, entry, &body, origin)?;
             record(AgentMessage {
                 from: from.clone(),
                 to: entry.id.clone(),
                 content: params.message.clone(),
                 timestamp: now,
             });
-            Ok(outcome)
+            Ok(outcome_text(entry, outcome, &answer_route.replace("<its id>", &entry.id)))
         };
 
         if params.to.trim() == "*" {
@@ -366,9 +486,9 @@ mod tests {
 
     struct Recorder(parking_lot::Mutex<Vec<String>>);
     impl AgentMessenger for Recorder {
-        fn send_message(&self, text: &str) -> Result<String, String> {
+        fn send_message(&self, text: &str, _origin: MessageOrigin) -> Result<SendOutcome, String> {
             self.0.lock().push(text.to_string());
-            Ok("queued".to_string())
+            Ok(SendOutcome::Queued)
         }
     }
 
@@ -440,9 +560,9 @@ mod tests {
     async fn model_messages_resume_a_finished_agent_a_bounded_number_of_times() {
         struct Resumer(parking_lot::Mutex<usize>);
         impl AgentMessenger for Resumer {
-            fn send_message(&self, _text: &str) -> Result<String, String> {
+            fn send_message(&self, _text: &str, _origin: MessageOrigin) -> Result<SendOutcome, String> {
                 *self.0.lock() += 1;
-                Ok("loop target had finished; it was resumed with its full history and the message.".into())
+                Ok(SendOutcome::Resumed)
             }
         }
         let registry = global_agent_registry();
@@ -462,10 +582,71 @@ mod tests {
         assert!(refused.is_error);
         assert!(refused.content.contains("already resumed by agent messages 5 times"), "{}", refused.content);
         assert_eq!(*resumer.0.lock(), MODEL_RESUME_LIMIT, "the refused message was not delivered");
-        // The window: older resumes stop counting.
+        // The window: older resumes stop counting (and the map forgets them).
         let entry = registry.get("sm-loop").unwrap();
         let later = std::time::Instant::now() + MODEL_RESUME_WINDOW + std::time::Duration::from_secs(1);
-        assert!(check_model_resume(&entry, later).is_ok());
+        assert!(reserve_model_resume(&entry, later).is_ok());
+        assert_eq!(MODEL_RESUMES.get("sm-loop").unwrap().len(), 1);
+    }
+
+    /// Final wave R6: the check and the count are one step, so parallel
+    /// resumes cannot exceed the limit; a stop in progress counts as a
+    /// resume; a delivery that did not resume gives its reservation back.
+    #[test]
+    fn the_resume_limit_is_atomic_and_counts_resumes_after_a_stop() {
+        struct Outcome(SendOutcome, std::sync::atomic::AtomicUsize);
+        impl AgentMessenger for Outcome {
+            fn send_message(&self, _text: &str, _origin: MessageOrigin) -> Result<SendOutcome, String> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.0)
+            }
+        }
+        let registry = global_agent_registry();
+        // Many threads at once against a finished agent: exactly LIMIT pass.
+        registry.register(AgentSpec::new("sm-race", "sm race", AgentKind::Background), CostTracker::new());
+        registry.finish("sm-race", AgentStatus::Done, None);
+        let counter = Arc::new(Outcome(SendOutcome::Resumed, std::sync::atomic::AtomicUsize::new(0)));
+        registry.set_messenger("sm-race", counter.clone());
+        let entry = registry.get("sm-race").unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let passed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (barrier, passed, entry) = (barrier.clone(), passed.clone(), entry.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if deliver_model_message(&global_agent_registry(), &entry, "hi", MessageOrigin::default()).is_ok() {
+                        passed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(passed.load(std::sync::atomic::Ordering::SeqCst), MODEL_RESUME_LIMIT);
+
+        // A stopping agent (token cancelled, not ended yet) counts too.
+        registry.register(AgentSpec::new("sm-stopping", "sm stopping", AgentKind::Background), CostTracker::new());
+        let token = tokio_util::sync::CancellationToken::new();
+        registry.set_cancel_token("sm-stopping", token.clone());
+        token.cancel();
+        registry.set_messenger("sm-stopping", Arc::new(Outcome(SendOutcome::AfterStop, Default::default())));
+        let stopping = registry.get("sm-stopping").unwrap();
+        for _ in 0..MODEL_RESUME_LIMIT {
+            assert!(deliver_model_message(&registry, &stopping, "x", MessageOrigin::default()).is_ok());
+        }
+        assert!(deliver_model_message(&registry, &stopping, "x", MessageOrigin::default()).is_err());
+
+        // Running agents are never limited; a reservation that did not
+        // resume is given back.
+        registry.register(AgentSpec::new("sm-live", "sm live", AgentKind::Background), CostTracker::new());
+        registry.set_messenger("sm-live", Arc::new(Outcome(SendOutcome::Queued, Default::default())));
+        let live = registry.get("sm-live").unwrap();
+        for _ in 0..(MODEL_RESUME_LIMIT * 3) {
+            assert!(deliver_model_message(&registry, &live, "x", MessageOrigin::default()).is_ok());
+        }
+        assert!(MODEL_RESUMES.get("sm-live").is_none());
     }
 
     #[test]
