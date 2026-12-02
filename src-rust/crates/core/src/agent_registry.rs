@@ -114,6 +114,9 @@ pub enum AgentActivity {
     Retrying { attempt: u32, max_attempts: u32 },
     /// Waiting for input (between turns).
     WaitingForInput,
+    /// Not started yet: waiting for one of the `limit` executor slots
+    /// (managed-agents `max_concurrent_executors`).
+    QueuedForSlot { limit: u32 },
     /// The loop has returned.
     Finished,
 }
@@ -130,6 +133,7 @@ impl std::fmt::Display for AgentActivity {
                 max_attempts,
             } => write!(f, "retrying {attempt}/{max_attempts}"),
             Self::WaitingForInput => f.write_str("waiting for input"),
+            Self::QueuedForSlot { limit } => write!(f, "queued: {limit} running at most"),
             Self::Finished => f.write_str("finished"),
         }
     }

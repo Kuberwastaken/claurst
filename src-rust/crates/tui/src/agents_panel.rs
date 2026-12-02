@@ -417,6 +417,8 @@ fn activity_text(entry: &AgentEntry) -> String {
         // Waiting: running, with input typed to it not delivered yet. What
         // it is doing meanwhile (its tool, thinking) stays visible.
         AgentStatus::Waiting => match &entry.activity {
+            // Not started yet: waiting for a free executor slot.
+            queued @ AgentActivity::QueuedForSlot { .. } => queued.to_string(),
             AgentActivity::Starting
             | AgentActivity::WaitingForInput
             | AgentActivity::Finished => "waiting: input queued".to_string(),

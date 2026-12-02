@@ -168,6 +168,21 @@ pub fn filter_tools_for_mode(
     }
 }
 
+/// [`filter_tools_for_mode`] on an owned list: keep only the tools for
+/// `mode` (a worker loses [`COORDINATOR_ONLY_TOOLS`]).
+pub fn retain_tools_for_mode(
+    tools: Vec<Box<dyn claurst_tools::Tool>>,
+    mode: AgentMode,
+) -> Vec<Box<dyn claurst_tools::Tool>> {
+    match mode {
+        AgentMode::Coordinator | AgentMode::Normal => tools,
+        AgentMode::Worker => tools
+            .into_iter()
+            .filter(|t| !COORDINATOR_ONLY_TOOLS.contains(&t.name()))
+            .collect(),
+    }
+}
+
 /// Get the user context injected for coordinator sessions
 pub fn coordinator_user_context(available_tools: &[String], mcp_servers: &[String]) -> String {
     let tool_list = available_tools

@@ -1345,3 +1345,91 @@ async fn model_side_send_message_by_name_and_task_stop_by_id() {
     assert!(result.is_error && result.content.contains("cancelled"), "{}", result.content);
     assert_eq!(entry_named("p3 sync stop target").unwrap().status, AgentStatus::Stopped);
 }
+
+/// The tool names a recorded (OpenAI-shaped) request offered the model.
+fn request_tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A7 / G10: a background agent gets exactly the tools of its `tools`
+/// allowlist, like a sync agent (the background path used to ignore it).
+#[tokio::test(flavor = "multi_thread")]
+async fn background_agents_honour_the_tools_allowlist() {
+    let (address, bodies) = serve_recorded(vec![Step::Text("listed")]).await;
+    let ctx = context_for(address);
+    let mut input = agent_input("p3 bg allowlist", true);
+    input["tools"] = json!(["Glob", "Read"]);
+    let result = crate::agent_tool::AgentTool.execute(input, &ctx).await;
+    assert!(!result.is_error, "{}", result.content);
+    wait_for("p3 bg allowlist", |e| e.status.is_terminal()).await;
+    let mut sync_input = agent_input("p3 sync allowlist", false);
+    sync_input["tools"] = json!(["Glob", "Read"]);
+    let result = crate::agent_tool::AgentTool.execute(sync_input, &ctx).await;
+    assert!(!result.is_error, "{}", result.content);
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        let mut names = request_tool_names(body);
+        names.sort();
+        assert_eq!(names, ["Glob", "Read"], "background and sync agents alike");
+    }
+}
+
+/// A7 / G9: in managed-agents mode at most `max_concurrent_executors`
+/// executors run at once; extra spawns wait (shown as waiting, queued for a
+/// slot) and start when a slot frees up; a queued agent can be stopped
+/// before it ever sends a request; nothing deadlocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_mode_runs_at_most_max_concurrent_executors() {
+    let (address, bodies) = serve_recorded(vec![Step::Hang]).await;
+    let mut ctx = context_for(address);
+    ctx.managed_agent_config = Some(claurst_core::config::ManagedAgentConfig {
+        enabled: true,
+        manager_model: String::new(),
+        executor_model: String::new(),
+        executor_max_turns: 2,
+        max_concurrent_executors: 1,
+        budget_split: Default::default(),
+        total_budget_usd: None,
+        preset_name: None,
+        executor_isolation: false,
+    });
+    let first = start_background(&ctx, "p3 slot one").await;
+    let second = start_background(&ctx, "p3 slot two").await;
+    let third = start_background(&ctx, "p3 slot three").await;
+    wait_requests(&bodies, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(bodies.lock().unwrap().len(), 1, "one executor at a time");
+    for name in ["p3 slot two", "p3 slot three"] {
+        let queued = entry_named(name).unwrap();
+        assert_eq!(queued.status, AgentStatus::Waiting, "{name}");
+        assert_eq!(
+            queued.activity,
+            claurst_core::agent_registry::AgentActivity::QueuedForSlot { limit: 1 },
+            "{name}"
+        );
+    }
+    let registry = global_agent_registry();
+    // A queued agent stops without ever sending a request.
+    assert!(registry.cancel(&third));
+    let stopped = wait_for("p3 slot three", |e| e.status.is_terminal()).await;
+    assert_eq!(stopped.status, AgentStatus::Stopped);
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    // The running one stops: the next queued one gets the slot and starts.
+    assert!(registry.cancel(&first));
+    wait_for("p3 slot one", |e| e.status.is_terminal()).await;
+    wait_requests(&bodies, 2).await;
+    let running = wait_for("p3 slot two", |e| e.status == AgentStatus::Running).await;
+    assert_ne!(running.activity, claurst_core::agent_registry::AgentActivity::QueuedForSlot { limit: 1 });
+    assert!(registry.cancel(&second));
+    wait_for("p3 slot two", |e| e.status.is_terminal()).await;
+    assert_eq!(bodies.lock().unwrap().len(), 2, "the stopped queued agent never ran");
+}

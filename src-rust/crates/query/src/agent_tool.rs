@@ -37,12 +37,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use crate::agent_events::{agent_cost_tracker, AgentRun};
+use crate::agent_events::{agent_cost_tracker, AgentEvent, AgentEventKind, AgentRun};
 use crate::agent_session::{AgentSession, ResumeContext};
-use crate::{QueryConfig, QueryOutcome};
+use crate::{publish_agent_event, QueryConfig, QueryOutcome};
 use claurst_core::agent_registry::{
-    current_agent_id, global_agent_registry, scope_agent, AgentKind, AgentSpec, AgentStatus,
+    current_agent_id, global_agent_registry, scope_agent, AgentActivity, AgentKind, AgentSpec,
+    AgentStatus,
 };
+use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
 // Worktree isolation helpers
@@ -135,6 +137,126 @@ fn resolve_subagent_model(params: &AgentInput, ctx: &ToolContext) -> String {
             base_model
         }
     }
+}
+
+/// The tools a sub-agent gets: the `tools` allowlist when given (exactly
+/// those tools), else every tool but the Agent tool (no unbounded
+/// recursion). In coordinator mode (`coordinator_worker`, from
+/// `CLAURST_COORDINATOR_MODE`) a sub-agent is a worker, and the
+/// coordinator-only tools (Agent, SendMessage, TaskStop, TeamCreate,
+/// TeamDelete, SyntheticOutput) are removed even when the allowlist names
+/// them. Used by the sync, background and team paths alike.
+pub(crate) fn subagent_tools(
+    allowed: Option<&[String]>,
+    coordinator_worker: bool,
+) -> Vec<Box<dyn Tool>> {
+    let all = claurst_tools::all_tools();
+    let tools: Vec<Box<dyn Tool>> = match allowed {
+        Some(allowed) => all
+            .into_iter()
+            .filter(|t| allowed.iter().any(|name| name == t.name()))
+            .collect(),
+        None => all
+            .into_iter()
+            .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
+            .collect(),
+    };
+    if coordinator_worker {
+        crate::coordinator::retain_tools_for_mode(tools, crate::coordinator::AgentMode::Worker)
+    } else {
+        tools
+    }
+}
+
+/// The current executor-slot limit and its semaphore.
+type ExecutorSlots = Option<(u32, Arc<tokio::sync::Semaphore>)>;
+
+/// Executor slots of managed-agents mode: at most `max_concurrent_executors`
+/// executors run at once. Process-wide, re-created when the limit changes
+/// (runs holding a slot of the old limit keep it until they end).
+static EXECUTOR_SLOTS: once_cell::sync::Lazy<parking_lot::Mutex<ExecutorSlots>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+
+fn executor_slots(limit: u32) -> Arc<tokio::sync::Semaphore> {
+    let mut slots = EXECUTOR_SLOTS.lock();
+    match slots.as_ref() {
+        Some((current, semaphore)) if *current == limit => semaphore.clone(),
+        _ => {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(limit.max(1) as usize));
+            *slots = Some((limit, semaphore.clone()));
+            semaphore
+        }
+    }
+}
+
+/// The executor-slot limit that applies to a new sub-agent: managed-agents
+/// mode is on and the agent is started by the manager itself (the main
+/// session). Nested agents (started by an executor) and team members do not
+/// take a slot, so an executor waiting on its own sub-agent can never wait
+/// for a slot held by itself or its siblings (no deadlock).
+fn executor_slot_limit(ctx: &ToolContext) -> Option<u32> {
+    ctx.managed_agent_config
+        .as_ref()
+        .filter(|c| c.enabled && c.max_concurrent_executors > 0)
+        .filter(|_| current_agent_id().is_none())
+        .map(|c| c.max_concurrent_executors)
+}
+
+/// Wait for an executor slot (when a limit applies). While all slots are
+/// taken the agent's row shows it queued ("waiting", activity queued); it
+/// starts when a slot frees up. `None` when the agent was stopped while it
+/// waited; `Some(None)` when no limit applies.
+async fn wait_for_executor_slot(
+    agent_id: &str,
+    limit: Option<u32>,
+    cancel: &CancellationToken,
+) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+    let Some(limit) = limit else {
+        return Some(None);
+    };
+    let semaphore = executor_slots(limit);
+    if let Ok(permit) = semaphore.clone().try_acquire_owned() {
+        return Some(Some(permit));
+    }
+    let registry = global_agent_registry();
+    registry.set_activity(agent_id, AgentActivity::QueuedForSlot { limit });
+    if registry.set_status(agent_id, AgentStatus::Waiting) {
+        publish_agent_event(AgentEvent {
+            agent_id: agent_id.to_string(),
+            kind: AgentEventKind::StatusChanged(AgentStatus::Waiting),
+        });
+    }
+    let permit = tokio::select! {
+        permit = semaphore.acquire_owned() => permit.ok(),
+        _ = cancel.cancelled() => None,
+    }?;
+    registry.set_activity(agent_id, AgentActivity::Starting);
+    if registry.set_status(agent_id, AgentStatus::Running) {
+        publish_agent_event(AgentEvent {
+            agent_id: agent_id.to_string(),
+            kind: AgentEventKind::StatusChanged(AgentStatus::Running),
+        });
+    }
+    Some(Some(permit))
+}
+
+/// Run the agent once it has an executor slot (see
+/// [`wait_for_executor_slot`]), holding the slot until its run ends. A stop
+/// while it is still queued ends it stopped without a model request.
+async fn run_when_slot_free(
+    session: Arc<AgentSession>,
+    context: Arc<ResumeContext>,
+    run: AgentRun,
+    cancel: CancellationToken,
+    limit: Option<u32>,
+) -> QueryOutcome {
+    let id = session.id().to_string();
+    let Some(_slot) = wait_for_executor_slot(&id, limit, &cancel).await else {
+        let outcome = QueryOutcome::Cancelled;
+        run.finish(AgentStatus::Stopped, &format_outcome(&outcome)).await;
+        return outcome;
+    };
+    session.run_to_end(context, run, cancel).await
 }
 
 /// A sub-agent's turn cap: the model's explicit `max_turns` > the managed
@@ -278,6 +400,12 @@ impl Tool for AgentTool {
             Some(session.transcript().clone()),
         );
         session.attach();
+        // The agent's stop token: a CHILD of the parent's token, so a parent
+        // cancel propagates into the sub-agent (issue #218) while the
+        // registry (x, TaskStop, monitor cancel) can stop this agent alone.
+        // Attached at once, so the agent can be stopped even during setup.
+        let cancel = ctx.cancel_token.child_token();
+        run.set_cancel_token(cancel.clone());
         // Tools inside the agent (nested agents, model-billed tools) bill to
         // this agent, which forwards to the session total; a parent row's
         // tokens therefore include its nested agents.
@@ -308,18 +436,13 @@ impl Tool for AgentTool {
             },
         );
 
-        // Build the tool list for the sub-agent.
-        // Always exclude AgentTool itself to prevent unbounded recursion.
-        let all = claurst_tools::all_tools();
-        let agent_tools: Vec<Box<dyn Tool>> = if let Some(ref allowed) = params.tools {
-            all.into_iter()
-                .filter(|t| allowed.contains(&t.name().to_string()))
-                .collect()
-        } else {
-            all.into_iter()
-                .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
-                .collect()
-        };
+        // Build the tool list for the sub-agent (the same list for the sync
+        // and the background path): the allowlist, else all but the Agent
+        // tool; coordinator workers lose the coordinator-only tools.
+        let agent_tools =
+            subagent_tools(params.tools.as_deref(), crate::coordinator::is_coordinator_mode());
+        // Managed-agents mode: at most max_concurrent_executors run at once.
+        let slot_limit = executor_slot_limit(ctx);
 
         let system_prompt = params.system_prompt.unwrap_or_else(|| {
             let mut prompt = "You are a specialized AI agent helping with a specific sub-task. \
@@ -462,24 +585,16 @@ impl Tool for AgentTool {
             // Cancellation token shared between the registry and the spawned
             // sub-agent loop: signalling it via TaskRegistry::cancel (e.g. from a
             // monitor cancel) actually stops the loop instead of only relabeling
-            // the task (issue #219). Derive it as a CHILD of the parent's token
-            // so cancelling the parent query also cancels this sub-agent, while
-            // the registry can still cancel this sub-agent independently (#218).
-            let cancel = ctx.cancel_token.child_token();
+            // the task (issue #219). It is the agent's own token (a CHILD of the
+            // parent's, see above), the one its live registry entry stops with.
             task.cancel_token = Some(cancel.clone());
             let _ = claurst_core::tasks::global_registry().register(task);
-            // The live registry entry (registered at the top) stops with the
-            // same token.
-            run.set_cancel_token(cancel.clone());
 
-            // Re-create the tool list inside the closure so it is owned and Send.
-            let agent_tools_bg: Vec<Box<dyn Tool>> = claurst_tools::all_tools()
-                .into_iter()
-                .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
-                .collect();
+            // The same tool list as the sync path: the `tools` allowlist is
+            // honoured here too (it used to be ignored for background agents).
             let context = Arc::new(ResumeContext {
                 client: client.clone(),
-                tools: Arc::new(agent_tools_bg),
+                tools: Arc::new(agent_tools),
                 ctx: agent_ctx.clone(),
                 config: query_config.clone(),
                 worktree: git_root.clone().zip(worktree_path.clone()),
@@ -509,7 +624,7 @@ impl Tool for AgentTool {
                 // meanwhile), records the end, removes the worktree.
                 let outcome = scope_agent(
                     agent_id_bg.clone(),
-                    session.run_to_end(context, run, cancel),
+                    run_when_slot_free(session, context, run, cancel, slot_limit),
                 )
                 .await;
                 report_background_completion(
@@ -543,10 +658,8 @@ impl Tool for AgentTool {
         // -----------------------------------------------------------------------
         // Synchronous mode: run the sub-agent loop and wait for completion.
         // -----------------------------------------------------------------------
-        // Derive the sub-agent's token as a CHILD of the parent's so a parent
-        // cancel propagates into this sub-agent's own run_query_loop (issue #218).
-        let cancel = ctx.cancel_token.child_token();
-        run.set_cancel_token(cancel.clone());
+        // The sub-agent's token (created above) is a CHILD of the parent's,
+        // so a parent cancel propagates into its run_query_loop (issue #218).
         let context = Arc::new(ResumeContext {
             client: client.clone(),
             tools: Arc::new(agent_tools),
@@ -571,7 +684,7 @@ impl Tool for AgentTool {
         let mut body: Pin<Box<dyn std::future::Future<Output = QueryOutcome> + Send>> =
             Box::pin(scope_agent(
                 agent_id.clone(),
-                session.clone().run_to_end(context, run, cancel.clone()),
+                run_when_slot_free(session.clone(), context, run, cancel.clone(), slot_limit),
             ));
         // Only a sync agent the main session itself is waiting on is a
         // foreground job (Ctrl+B moves the outermost job, never one nested
@@ -871,17 +984,9 @@ pub(crate) async fn run_team_member(
         },
     );
 
-    // Build the tool list, filtering to the allowlist if provided.
-    let all = claurst_tools::all_tools();
-    let agent_tools: Vec<Box<dyn claurst_tools::Tool>> = if let Some(ref allowed) = tools {
-        all.into_iter()
-            .filter(|t| allowed.contains(&t.name().to_string()))
-            .collect()
-    } else {
-        all.into_iter()
-            .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
-            .collect()
-    };
+    // Build the tool list, filtering to the allowlist if provided (and to a
+    // worker's tools in coordinator mode).
+    let agent_tools = subagent_tools(tools.as_deref(), crate::coordinator::is_coordinator_mode());
 
     let system_prompt = system.unwrap_or_else(|| {
         "You are a specialized AI agent helping with a specific sub-task. \
@@ -950,6 +1055,36 @@ mod tests {
             preset_name: None,
             executor_isolation: false,
         }
+    }
+
+    fn names(tools: &[Box<dyn Tool>]) -> Vec<String> {
+        tools.iter().map(|t| t.name().to_string()).collect()
+    }
+
+    /// A7 / G10 + G6: the allowlist gives exactly those tools; without one,
+    /// all but Agent; a coordinator worker never gets the coordinator-only
+    /// tools, even when the allowlist names them.
+    #[test]
+    fn subagent_tool_lists_honour_the_allowlist_and_coordinator_mode() {
+        let allow = vec!["Glob".to_string(), "Read".to_string(), "SendMessage".to_string()];
+        assert_eq!(names(&subagent_tools(Some(&allow), false)).len(), 3);
+        let mut listed = names(&subagent_tools(Some(&allow), false));
+        listed.sort();
+        assert_eq!(listed, ["Glob", "Read", "SendMessage"]);
+        let all = names(&subagent_tools(None, false));
+        assert!(!all.iter().any(|n| n == "Agent"), "no unbounded recursion");
+        assert!(all.iter().any(|n| n == "SendMessage") && all.iter().any(|n| n == "TaskStop"));
+
+        let worker = names(&subagent_tools(None, true));
+        for banned in crate::coordinator::COORDINATOR_ONLY_TOOLS {
+            assert!(!worker.iter().any(|n| n == banned), "worker got {banned}");
+        }
+        assert!(worker.iter().any(|n| n == "Bash") && worker.iter().any(|n| n == "Read"));
+        let with_agent = vec!["Agent".to_string(), "TeamCreate".to_string(), "Glob".to_string()];
+        assert_eq!(names(&subagent_tools(Some(&with_agent), true)), ["Glob"]);
+        // (The Agent tool itself is not among the built-in tools; it is
+        // never offered to a sub-agent.)
+        assert_eq!(names(&subagent_tools(Some(&with_agent), false)), ["Glob", "TeamCreate"]);
     }
 
     /// MAX TURNS (12/02): a sub-agent without an explicit cap is unlimited;
