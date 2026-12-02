@@ -138,6 +138,19 @@ pub fn deliver_model_message(
     body: &str,
     origin: MessageOrigin,
 ) -> Result<SendOutcome, String> {
+    deliver_counted(registry, entry, body, origin, true)
+}
+
+/// [`deliver_model_message`]; `counted: false` for a reply carried back to
+/// a sending agent: it carries no reply sink of its own, so it cannot start
+/// a chain, and it is not refused by the resume limit.
+fn deliver_counted(
+    registry: &AgentRegistry,
+    entry: &AgentEntry,
+    body: &str,
+    origin: MessageOrigin,
+    counted: bool,
+) -> Result<SendOutcome, String> {
     let messenger = registry.messenger(&entry.id).ok_or_else(|| {
         format!("{} (id {}) cannot receive messages (no live session).", entry.name, entry.id)
     })?;
@@ -146,6 +159,7 @@ pub fn deliver_model_message(
         || registry
             .cancel_token(&entry.id)
             .is_some_and(|t| t.is_cancelled());
+    let would_resume = would_resume && counted;
     let at = std::time::Instant::now();
     if would_resume {
         reserve_model_resume(entry, at)?;
@@ -162,38 +176,59 @@ pub fn deliver_model_message(
 /// with completion wake-ups on), or a message into the sending agent's
 /// queue. `None` when nobody can receive it (wake-ups off).
 fn reply_sink(sender_id: Option<String>, ctx: &ToolContext) -> Option<ReplySink> {
+    let notifier = ctx
+        .completion_notifier
+        .clone()
+        .filter(|_| ctx.config.subagent_completion_wakeups());
     match sender_id {
         None => {
-            let notifier = ctx
-                .completion_notifier
-                .clone()
-                .filter(|_| ctx.config.subagent_completion_wakeups())?;
+            let notifier = notifier?;
             Some(Arc::new(move |reply: &AgentReply| {
-                let state = reply.status.to_string();
-                notifier.notify(crate::completion_notice(
-                    "subagent",
-                    &[
-                        ("id", reply.agent_id.as_str()),
-                        ("state", state.as_str()),
-                        ("description", reply.name.as_str()),
-                        ("reply_to", "your SendMessage"),
-                    ],
-                    &reply.text,
-                ));
+                notify_main(&notifier, reply, "your SendMessage");
             }))
         }
         Some(sender) => Some(Arc::new(move |reply: &AgentReply| {
             let registry = global_agent_registry();
-            let Some(target) = registry.get_known(&sender) else {
-                return;
-            };
             let body = format!("[Reply from {} (id {})]\n{}", reply.name, reply.agent_id, reply.text);
             let origin = MessageOrigin { sender_id: Some(reply.agent_id.clone()), reply: None };
-            if let Err(reason) = deliver_model_message(&registry, &target, &body, origin) {
-                tracing::warn!(agent_id = %sender, "reply not delivered: {reason}");
+            let delivered = match registry.get_known(&sender) {
+                Some(target) => deliver_counted(&registry, &target, &body, origin, false),
+                None => Err(format!("agent {sender} is no longer known")),
+            };
+            if let Err(reason) = delivered {
+                // The sending agent cannot take it: the main session gets the
+                // answer instead, so it is never lost.
+                let sender_name = registry
+                    .get_known(&sender)
+                    .map(|e| e.name)
+                    .unwrap_or_else(|| sender.clone());
+                let reply_to =
+                    format!("a SendMessage of agent {sender_name}, which could not take the reply: {reason}");
+                match &notifier {
+                    Some(notifier) => notify_main(notifier, reply, &reply_to),
+                    None => tracing::warn!(
+                        agent_id = %sender,
+                        "reply not delivered and completion notices are off: {reason}"
+                    ),
+                }
             }
         })),
     }
+}
+
+/// A completion notice to the main session carrying an agent's answer.
+fn notify_main(notifier: &crate::CompletionNotifier, reply: &AgentReply, reply_to: &str) {
+    let state = reply.status.to_string();
+    notifier.notify(crate::completion_notice(
+        "subagent",
+        &[
+            ("id", reply.agent_id.as_str()),
+            ("state", state.as_str()),
+            ("description", reply.name.as_str()),
+            ("reply_to", reply_to),
+        ],
+        &reply.text,
+    ));
 }
 
 /// What SendMessage tells the sender about a delivery, including how a
@@ -653,6 +688,57 @@ mod tests {
     fn previews_never_split_characters() {
         assert_eq!(preview_of("héllo", 2), "hé…");
         assert_eq!(preview_of("ok", 60), "ok");
+    }
+
+    /// Residual pass FW-5: a reply that the sending agent cannot take (no
+    /// live session) falls back to a completion notice to the main session;
+    /// a reply is never refused by the resume limit.
+    #[test]
+    fn an_undeliverable_reply_reaches_the_main_session_and_replies_are_not_limited() {
+        use claurst_core::agent_registry::AgentReply;
+        let registry = global_agent_registry();
+        let notices = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let mut context = ctx();
+        let sink_notices = notices.clone();
+        context.completion_notifier = Some(crate::CompletionNotifier::new(move |msg| sink_notices.lock().push(msg)));
+        let reply = AgentReply {
+            agent_id: "fw5-b".into(),
+            name: "fw5 answerer".into(),
+            status: AgentStatus::Done,
+            text: "the answer is 7".into(),
+        };
+        // A finished sender without a live session.
+        registry.register(AgentSpec::new("fw5-gone", "fw5 gone sender", AgentKind::Background), CostTracker::new());
+        registry.finish("fw5-gone", AgentStatus::Done, None);
+        let sink = reply_sink(Some("fw5-gone".into()), &context).expect("a sink for an agent sender");
+        sink(&reply);
+        let got = notices.lock().clone();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("the answer is 7") && got[0].contains("could not take the reply"), "{got:?}");
+
+        // A finished sender at its resume limit still gets the reply.
+        registry.register(AgentSpec::new("fw5-full", "fw5 busy sender", AgentKind::Background), CostTracker::new());
+        registry.finish("fw5-full", AgentStatus::Done, None);
+        struct Resumer(parking_lot::Mutex<Vec<String>>);
+        impl AgentMessenger for Resumer {
+            fn send_message(&self, text: &str, _origin: MessageOrigin) -> Result<SendOutcome, String> {
+                self.0.lock().push(text.to_string());
+                Ok(SendOutcome::Resumed)
+            }
+        }
+        let inbox = Arc::new(Resumer(parking_lot::Mutex::new(Vec::new())));
+        registry.set_messenger("fw5-full", inbox.clone());
+        let entry = registry.get_known("fw5-full").unwrap();
+        let now = std::time::Instant::now();
+        for _ in 0..MODEL_RESUME_LIMIT {
+            reserve_model_resume(&entry, now).unwrap();
+        }
+        assert!(reserve_model_resume(&entry, now).is_err(), "at its limit");
+        let sink = reply_sink(Some("fw5-full".into()), &context).unwrap();
+        sink(&reply);
+        assert_eq!(inbox.0.lock().len(), 1, "the reply was delivered despite the limit");
+        assert!(inbox.0.lock()[0].starts_with("[Reply from fw5 answerer"));
+        assert_eq!(notices.lock().len(), 1, "no fallback notice needed");
     }
 
     fn ctx() -> ToolContext {
