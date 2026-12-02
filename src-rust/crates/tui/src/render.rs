@@ -1363,24 +1363,49 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
     app.last_msg_area.set(msg_area);
 
     let lines = render_message_items(app, msg_area.width);
-    render_transcript_lines(frame, app, msg_area, lines, true);
+    render_transcript_lines(frame, app, msg_area, &[&lines], true);
 }
 
 /// Draw transcript `lines` into `msg_area` with the pane's scrolling,
 /// search highlight, keyboard selection, scrollbar and new-message
 /// indicator. `track_messages` maps screen rows to main-session messages
 /// (for the message context menu); an agent's view does not.
+///
+/// The content is given as consecutive `segments` (borrowed, never copied
+/// whole): only the rows in view are cloned for drawing, so a long cached
+/// transcript costs the same per frame as a short one.
 fn render_transcript_lines(
     frame: &mut Frame,
     app: &App,
     msg_area: Rect,
-    lines: Vec<RenderedLineItem>,
+    segments: &[&[RenderedLineItem]],
     track_messages: bool,
 ) {
+    let total: usize = segments.iter().map(|s| s.len()).sum();
+    let all = || segments.iter().flat_map(|s| s.iter());
+
+    // Compute total virtual height and apply scroll clamping.
+    // When auto_scroll is on we always show the tail; otherwise we respect
+    // the user's scroll_offset.
+    let content_height = total.min(u16::MAX as usize) as u16;
+    let visible_height = msg_area.height; // no borders, full height available
+    let max_scroll = content_height.saturating_sub(visible_height) as usize;
+    let scroll = if app.auto_scroll {
+        max_scroll
+    } else {
+        max_scroll.saturating_sub(app.scroll_offset)
+    };
+    // Only the rows in view are cloned for drawing.
+    let window: Vec<RenderedLineItem> = all()
+        .skip(scroll)
+        .take(msg_area.height as usize)
+        .cloned()
+        .collect();
+
     // Highlight search matches in transcript when global search is active
-    let lines = if app.global_search.visible && !app.global_search.query.is_empty() {
+    let window = if app.global_search.visible && !app.global_search.query.is_empty() {
         let query_lc = app.global_search.query.to_lowercase();
-        lines
+        window
             .into_iter()
             .map(|mut item| {
                 if item.search_text.to_lowercase().contains(query_lc.as_str()) {
@@ -1406,15 +1431,9 @@ fn render_transcript_lines(
             })
             .collect()
     } else {
-        lines
+        window
     };
 
-    // Compute total virtual height and apply scroll clamping.
-    // When auto_scroll is on we always show the tail; otherwise we respect
-    // the user's scroll_offset.
-    let content_height = lines.len() as u16;
-    let visible_height = msg_area.height; // no borders, full height available
-    let max_scroll = content_height.saturating_sub(visible_height) as usize;
     // Publish the max meaningful scroll offset so the next scroll event can
     // clamp `scroll_offset` against it (the content height is only known here,
     // at render time). Prevents unbounded inflation when scrolling past the top
@@ -1424,23 +1443,11 @@ fn render_transcript_lines(
     // scroll_offset counts lines above the bottom (0 = at bottom).
     // ratatui scroll() takes an absolute top-row index, so convert:
     //   top_row = max_scroll - scroll_offset  (clamped to [0, max_scroll])
-    let scroll = if app.auto_scroll {
-        max_scroll
-    } else {
-        max_scroll.saturating_sub(app.scroll_offset)
-    };
 
     let mut visible_rows: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
     let mut thinking_rows: std::collections::HashMap<u16, u64> = std::collections::HashMap::new();
-    for (idx, item) in lines
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(msg_area.height as usize)
-    {
-        let screen_row = msg_area
-            .y
-            .saturating_add((idx.saturating_sub(scroll)) as u16);
+    for (idx, item) in window.iter().enumerate() {
+        let screen_row = msg_area.y.saturating_add(idx as u16);
         if let Some(message_index) = item.message_index.filter(|_| track_messages) {
             visible_rows.insert(screen_row, message_index);
         }
@@ -1461,18 +1468,17 @@ fn render_transcript_lines(
     // truth for copy (so selections extending past the viewport copy in
     // full). Must run before `lines` is moved into the list widget.
     if app.kb_select_mode && app.kb_terminal_width == app.last_terminal_width.get() {
-        let texts: Vec<String> = lines
-            .iter()
-            .map(|item| flatten_line_text(&item.line))
-            .collect();
+        let texts: Vec<String> = all().map(|item| flatten_line_text(&item.line)).collect();
         *app.kb_line_text.borrow_mut() = texts;
     }
 
     // Track scroll offset for selection validation
     app.last_render_scroll_offset.set(scroll as u16);
 
-    list.set_items(lines);
-    list.scroll_offset = scroll as u16;
+    // The window starts at the first row in view.
+    list.sticky_bottom = false;
+    list.set_items(window);
+    list.scroll_offset = 0;
 
     // Project the keyboard selection's content lines to screen rows so
     // apply_selection_highlight (the topmost post-pass in render_app) can
@@ -1566,8 +1572,13 @@ fn render_agent_transcript(
 ) {
     app.footer_right_column_area.set(Rect::default());
     app.last_msg_area.set(area);
-    let items = agent_transcript_items(app, view, area.width);
-    render_transcript_lines(frame, app, area, items, false);
+    let (head, body, tail) = agent_transcript_items(app, view, area.width);
+    render_transcript_lines(frame, app, area, &[&head, &body, &tail], false);
+}
+
+/// Forget the agent view's cached body (the view was closed).
+pub(crate) fn clear_agent_view_cache() {
+    AGENT_VIEW_CACHE.with(|cache| *cache.borrow_mut() = None);
 }
 
 /// What the agent view's cached body depends on.
@@ -1579,16 +1590,15 @@ struct AgentViewCacheKey {
     /// The expanded thinking blocks (the set's contents, not its size).
     expanded: u64,
     accent: Color,
-    anim: u64,
 }
 
 struct AgentViewCache {
     key: AgentViewCacheKey,
-    items: Vec<RenderedLineItem>,
-    dropped_turns: usize,
-    dropped_steps: usize,
-    /// Where in `items` the "N earlier steps not kept" marker goes.
-    steps_marker_at: usize,
+    /// The static part of the view (markers and the conversation), shared
+    /// with each frame without copying.
+    body: std::rc::Rc<Vec<RenderedLineItem>>,
+    /// The loop's status line while the agent runs (drawn per frame with a
+    /// spinner).
     status: Option<String>,
 }
 
@@ -1647,7 +1657,9 @@ fn agent_transcript_body(
         turn_metadata: &[],
         system_annotations: &annotations,
     };
-    build_view_items(app, &conversation, width)
+    // Fixed frame: the cached body never depends on the animation; the
+    // view draws its spinner line separately each frame.
+    build_view_items(app, &conversation, width, 0)
 }
 
 /// Index in the agent view's `body` right after the prompt of the oldest
@@ -1668,12 +1680,19 @@ fn first_prompt_end(
         .unwrap_or(0)
 }
 
-/// Lines of the agent view (see [`render_agent_transcript`]).
+/// Lines of the agent view (see [`render_agent_transcript`]): the live
+/// header, the cached body (rebuilt only when the transcript, the width, the
+/// expanded thinking or the accent change, never for the animation), and the
+/// live tail (spinner status line, undelivered messages).
 fn agent_transcript_items(
     app: &App,
     view: &crate::agent_view::AgentViewState,
     width: u16,
-) -> Vec<RenderedLineItem> {
+) -> (
+    Vec<RenderedLineItem>,
+    std::rc::Rc<Vec<RenderedLineItem>>,
+    Vec<RenderedLineItem>,
+) {
     // A live entry, or the history row of an agent that left the panel.
     let entry = app.agents_panel.registry().get_known(&view.agent_id);
     let dim = Style::default().fg(Color::DarkGray);
@@ -1705,8 +1724,8 @@ fn agent_transcript_items(
     );
 
     // The body (the agent's conversation) is rebuilt only when the
-    // transcript changed (its version), the width or the expanded thinking
-    // blocks changed, or, while the agent runs, for the next animation step.
+    // transcript changed (its version), the width, the expanded thinking
+    // blocks or the accent changed; the animation is drawn in the tail.
     // The transcript lock is held only to copy the state, never while
     // rendering, so the agent's event forwarder is not held up.
     let transcript = view.session.transcript().clone();
@@ -1717,51 +1736,88 @@ fn agent_transcript_items(
         width,
         expanded: thinking_expanded_key(&app.thinking_expanded),
         accent: app.accent_color,
-        anim: if running { app.frame_count / 2 } else { 0 },
     };
     let cached = AGENT_VIEW_CACHE.with(|cache| {
         cache
             .borrow()
             .as_ref()
             .filter(|c| c.key == key)
-            .map(|c| {
-                (
-                    c.items.clone(),
-                    c.dropped_turns,
-                    c.dropped_steps,
-                    c.steps_marker_at,
-                    c.status.clone(),
-                )
-            })
+            .map(|c| (c.body.clone(), c.status.clone()))
     });
-    let (body, dropped_turns, dropped_steps, steps_marker_at, status) = match cached {
+    let (body, status) = match cached {
         Some(hit) => hit,
         None => {
             let snapshot = transcript.lock().clone();
-            let body = agent_transcript_body(app, &snapshot, width);
-            let steps_marker_at = first_prompt_end(&snapshot, &body, width);
+            let body = agent_view_static_body(app, &snapshot, width);
             #[cfg(test)]
             AGENT_VIEW_BUILDS.with(|n| n.set(n.get() + 1));
             let status = snapshot.status.clone().filter(|_| snapshot.running);
+            let body = std::rc::Rc::new(body);
             AGENT_VIEW_CACHE.with(|cache| {
                 *cache.borrow_mut() = Some(AgentViewCache {
                     key,
-                    items: body.clone(),
-                    dropped_turns: snapshot.dropped_turns,
-                    dropped_steps: snapshot.dropped_steps,
-                    steps_marker_at,
+                    body: body.clone(),
                     status: status.clone(),
                 });
             });
-            (
-                body,
-                snapshot.dropped_turns,
-                snapshot.dropped_steps,
-                steps_marker_at,
-                status,
-            )
+            (body, status)
         }
     };
+
+    // Live tail: the status line with a spinner while the agent runs, and
+    // the messages not delivered yet.
+    let mut tail = Vec::new();
+    if running {
+        let line = status
+            .as_deref()
+            .map(crate::agents_panel::one_line)
+            .unwrap_or_else(|| "working".to_string());
+        push_rendered_items(
+            &mut tail,
+            vec![Line::from(vec![
+                Span::styled(format!("  {} ", spinner_char(app.frame_count)), Style::default().fg(app.accent_color)),
+                Span::styled(line, dim),
+            ])],
+            None,
+            false,
+        );
+    }
+    let pending = view.session.pending_messages();
+    if !pending.is_empty() {
+        let grey = Style::default().fg(Color::DarkGray);
+        let lines: Vec<Line<'static>> = pending
+            .iter()
+            .map(|text| {
+                Line::from(vec![
+                    Span::styled("  \u{276f} ", grey),
+                    Span::styled(crate::agents_panel::one_line(text), grey),
+                    Span::styled(
+                        "  (queued: delivered after its current tool calls)",
+                        grey.add_modifier(Modifier::DIM),
+                    ),
+                ])
+            })
+            .collect();
+        push_rendered_items(&mut tail, lines, None, false);
+        push_blank_item(&mut tail);
+    }
+    (items, body, tail)
+}
+
+/// The static part of the agent view: the dropped-turns marker, a blank
+/// line, and the conversation with the dropped-steps marker after the
+/// oldest kept prompt.
+fn agent_view_static_body(
+    app: &App,
+    snapshot: &claurst_query::TranscriptState,
+    width: u16,
+) -> Vec<RenderedLineItem> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut items = Vec::new();
+    let body = agent_transcript_body(app, snapshot, width);
+    let steps_marker_at = first_prompt_end(snapshot, &body, width);
+    let dropped_turns = snapshot.dropped_turns;
+    let dropped_steps = snapshot.dropped_steps;
     // Whole turns dropped came before everything kept: their marker goes
     // on top.
     if dropped_turns > 0 {
@@ -1798,38 +1854,6 @@ fn agent_transcript_items(
         body.splice(at..at, marker_items);
     }
     items.extend(body);
-    if let Some(status) = status {
-        push_rendered_items(
-            &mut items,
-            vec![Line::from(Span::styled(
-                format!("  {}", crate::agents_panel::one_line(&status)),
-                dim,
-            ))],
-            None,
-            false,
-        );
-    }
-
-    // Messages typed to the agent and not delivered yet: grey, in order.
-    let pending = view.session.pending_messages();
-    if !pending.is_empty() {
-        let grey = Style::default().fg(Color::DarkGray);
-        let lines: Vec<Line<'static>> = pending
-            .iter()
-            .map(|text| {
-                Line::from(vec![
-                    Span::styled("  \u{276f} ", grey),
-                    Span::styled(crate::agents_panel::one_line(text), grey),
-                    Span::styled(
-                        "  (queued: delivered after its current tool calls)",
-                        grey.add_modifier(Modifier::DIM),
-                    ),
-                ])
-            })
-            .collect();
-        push_rendered_items(&mut items, lines, None, false);
-        push_blank_item(&mut items);
-    }
     items
 }
 
@@ -2016,6 +2040,7 @@ fn append_turn_items(
 /// the streaming path serve the committed prefix from cache and rebuild only the
 /// live tail without any risk of ghosting.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_message_items_range(
     app: &App,
     view: &ConversationView<'_>,
@@ -2025,6 +2050,7 @@ fn build_message_items_range(
     start: usize,
     end: usize,
     emit_end_annotations: bool,
+    frame_count: u64,
     items: &mut Vec<RenderedLineItem>,
 ) {
     let mut index = start;
@@ -2042,7 +2068,7 @@ fn build_message_items_range(
         let message = &view.messages[index];
         if message.role == Role::User {
             if let Some(&turn) = turn_map.get(&index) {
-                append_turn_items(items, turn, ctx, app.frame_count, app.accent_color);
+                append_turn_items(items, turn, ctx, frame_count, app.accent_color);
                 index = turn.end_message_index + 1;
                 continue;
             }
@@ -2076,13 +2102,20 @@ fn build_all_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
     // scrolls away with the conversation instead of sitting in a fixed header
     // (issue #310).
     push_rendered_items(&mut items, welcome_banner_lines(app, width), None, false);
-    items.extend(build_view_items(app, &ConversationView::of_app(app), width));
+    items.extend(build_view_items(app, &ConversationView::of_app(app), width, app.frame_count));
     items
 }
 
 /// The transcript items of any conversation (the main session's or a
 /// sub-agent's), built from scratch: no welcome banner, no caching.
-fn build_view_items(app: &App, view: &ConversationView<'_>, width: u16) -> Vec<RenderedLineItem> {
+/// `frame_count` drives the animated parts (spinners, shimmer); the agent
+/// view passes a fixed value so its cached body does not depend on the frame.
+fn build_view_items(
+    app: &App,
+    view: &ConversationView<'_>,
+    width: u16,
+    frame_count: u64,
+) -> Vec<RenderedLineItem> {
     // Build `tool_names` and the render context ONCE per rebuild and lend them
     // to every message renderer (issue #222).
     let tool_names = build_tool_names(view.messages);
@@ -2101,12 +2134,12 @@ fn build_view_items(app: &App, view: &ConversationView<'_>, width: u16) -> Vec<R
 
     let total = view.messages.len();
     let mut items = Vec::new();
-    build_message_items_range(app, view, width, &ctx, &turn_map, 0, total, true, &mut items);
+    build_message_items_range(app, view, width, &ctx, &turn_map, 0, total, true, frame_count, &mut items);
 
     if total == 0 && !view.tool_use_blocks.is_empty() {
         for block in view.tool_use_blocks {
             let mut lines = Vec::new();
-            render_tool_block_lines(&mut lines, block, app.frame_count);
+            render_tool_block_lines(&mut lines, block, frame_count);
             push_rendered_items(&mut items, lines, None, false);
             push_blank_item(&mut items);
         }
@@ -2232,6 +2265,7 @@ fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
             0,
             split_idx,
             false,
+            app.frame_count,
             &mut prefix,
         );
         COMPLETED_MSG_CACHE.with(|cache| {
@@ -2252,7 +2286,7 @@ fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
 
     // Live tail: the actively-streaming turn, rebuilt fresh every frame.
     build_message_items_range(
-        app, &view, width, &ctx, &turn_map, split_idx, total, true, &mut items,
+        app, &view, width, &ctx, &turn_map, split_idx, total, true, app.frame_count, &mut items,
     );
     items
 }

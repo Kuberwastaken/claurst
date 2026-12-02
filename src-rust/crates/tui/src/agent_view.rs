@@ -140,6 +140,9 @@ impl App {
 
     /// Leave the agent view: the main conversation comes back where it was.
     pub fn close_agent_view(&mut self) {
+        // The view's cached body (up to a whole rendered transcript) is not
+        // kept once the view is closed.
+        crate::render::clear_agent_view_cache();
         if let Some(view) = self.agent_view.take() {
             let (offset, auto, new) = view.saved_scroll;
             self.scroll_offset = offset;
@@ -1270,6 +1273,104 @@ mod tests {
         app.close_agent_view();
         assert!(app.intercept_slash_command("now"));
         assert!(app.status_message.as_deref().unwrap_or_default().contains("agent's view"));
+    }
+
+    /// A transcript of about 2 MiB (the store's bound): 200 turns of a
+    /// markdown reply, a tool call with input and a result each.
+    fn big_transcript(transcript: &AgentTranscript) {
+        let reply = "Here is what I found in the parser:
+
+- `parse_expr` handles **binary** operators
+- precedence climbing in `climb()`
+
+```rust
+fn climb(&mut self, min: u8) -> Expr { todo_free_example() }
+```
+".repeat(18);
+        for turn in 0..200 {
+            transcript.push_user(format!("step {turn}: keep going"));
+            for call in 0..3 {
+                let id = format!("t{turn}-{call}");
+                feed(
+                    transcript,
+                    vec![
+                        QueryEvent::MessageCommitted(Message::assistant(reply.clone())),
+                        QueryEvent::ToolStart {
+                            tool_name: "Bash".into(),
+                            tool_id: id.clone(),
+                            input_json: format!(r#"{{"command":"cargo test -p crate{turn} -- case{call}"}}"#),
+                        },
+                        QueryEvent::ToolEnd {
+                            tool_name: "Bash".into(),
+                            tool_id: id,
+                            result: "test result: ok. 12 passed; 0 failed
+all good
+finished".into(),
+                            is_error: false,
+                        },
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Final wave I4: while the agent runs and nothing new arrives, frames
+    /// do not rebuild the body (the spinner is drawn apart from it).
+    #[test]
+    fn a_running_agent_view_does_not_rebuild_without_new_content() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "run1", "busy viewer", AgentKind::Background);
+        session.transcript().on_running();
+        feed(session.transcript(), vec![QueryEvent::MessageCommitted(Message::assistant("partial reply text"))]);
+        open_first_row(&mut app);
+        let builds = || crate::render::AGENT_VIEW_BUILDS.with(|n| n.get());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let before = builds();
+        let mut spinners = std::collections::HashSet::new();
+        for _ in 0..20 {
+            app.frame_count += 1;
+            terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+            let screen = buffer_lines(terminal.backend().buffer()).join("
+");
+            let line = screen.lines().find(|l| l.contains("working")).map(str::to_string);
+            spinners.insert(line);
+        }
+        assert_eq!(builds(), before, "no rebuild while running without new content");
+        assert!(spinners.len() > 1, "the spinner still moves: {spinners:?}");
+        app.close_agent_view();
+        open_first_row(&mut app);
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        assert_eq!(builds(), before + 1, "reopened: built again (the cache was cleared on close)");
+    }
+
+    /// Final wave I4 timing (release build, `--ignored`): ms per frame for
+    /// the agent view of a ~2 MiB transcript while the agent runs.
+    #[test]
+    #[ignore]
+    fn agent_view_render_timing() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "timing", "timing agent", AgentKind::Background);
+        big_transcript(session.transcript());
+        session.transcript().on_running();
+        let bytes = session.transcript().lock().bytes();
+        open_first_row(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(150, 46)).unwrap();
+        let first = std::time::Instant::now();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let first_ms = first.elapsed().as_secs_f64() * 1000.0;
+        let frames = 60;
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            app.frame_count += 1;
+            terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        }
+        let per_frame = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!(
+            "AGENT-VIEW-TIMING transcript_bytes={bytes} first_frame_ms={first_ms:.2} running_frame_ms={per_frame:.3} frames={frames}"
+        );
     }
 
     #[test]
