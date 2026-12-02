@@ -61,6 +61,51 @@ pub fn agent_task_rows(registry: &AgentRegistry, now: DateTime<Utc>) -> Vec<Agen
     rows
 }
 
+/// A background shell task (a Bash command started in the background, or
+/// moved there with Ctrl+B) shown in its own section of `/tasks`.
+#[derive(Debug, Clone)]
+pub struct ShellTaskRow {
+    pub id: String,
+    pub name: String,
+    pub running: bool,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    /// The last line of its output, if any.
+    pub last_line: Option<String>,
+}
+
+/// Background shell tasks of the task registry that are not agents (those
+/// have their own rows): running first, then the most recent; at most 20.
+pub fn shell_task_rows(registry: &AgentRegistry) -> Vec<ShellTaskRow> {
+    let mut rows: Vec<ShellTaskRow> = claurst_core::tasks::global_registry()
+        .list()
+        .into_iter()
+        .filter(|t| !t.name.starts_with("subagent:") && registry.get_known(&t.id).is_none())
+        .map(|t| ShellTaskRow {
+            running: t.is_running(),
+            status: t.status.to_string(),
+            last_line: t.output.iter().rev().find(|l| !l.trim().is_empty()).cloned(),
+            id: t.id,
+            name: t.name,
+            started_at: t.started_at,
+            completed_at: t.completed_at,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.running.cmp(&a.running).then(b.started_at.cmp(&a.started_at)));
+    rows.truncate(20);
+    rows
+}
+
+/// The ids of all rows in list order (agents, then shell tasks).
+fn row_ids(agents: &[AgentTaskRow], shells: &[ShellTaskRow]) -> Vec<String> {
+    agents
+        .iter()
+        .map(|r| r.entry.id.clone())
+        .chain(shells.iter().map(|r| r.id.clone()))
+        .collect()
+}
+
 /// State of the `/tasks` list.
 #[derive(Debug, Default)]
 pub struct AgentTasksView {
@@ -88,20 +133,20 @@ impl AgentTasksView {
         self.message = None;
     }
 
-    /// The selected row's index in `rows`.
-    pub fn selected_index(&self, rows: &[AgentTaskRow]) -> Option<usize> {
-        if rows.is_empty() {
+    /// The selected row's index among `ids` (all rows, in list order).
+    pub fn selected_index(&self, ids: &[String]) -> Option<usize> {
+        if ids.is_empty() {
             return None;
         }
         self.selected_id
             .as_deref()
-            .and_then(|id| rows.iter().position(|r| r.entry.id == id))
-            .or(Some(self.last_index.min(rows.len() - 1)))
+            .and_then(|id| ids.iter().position(|r| r == id))
+            .or(Some(self.last_index.min(ids.len() - 1)))
     }
 
-    fn select(&mut self, rows: &[AgentTaskRow], index: usize) {
-        if let Some(row) = rows.get(index) {
-            self.selected_id = Some(row.entry.id.clone());
+    fn select(&mut self, ids: &[String], index: usize) {
+        if let Some(id) = ids.get(index) {
+            self.selected_id = Some(id.clone());
             self.last_index = index;
         }
     }
@@ -163,18 +208,43 @@ impl App {
         }
         let registry = self.agents_panel.registry().clone();
         let rows = agent_task_rows(&registry, Utc::now());
-        let current = self.agent_tasks.selected_index(&rows);
+        let shells = shell_task_rows(&registry);
+        let ids = row_ids(&rows, &shells);
+        let current = self.agent_tasks.selected_index(&ids);
+        // A shell task row (after the agents).
+        let shell = current
+            .and_then(|i| i.checked_sub(rows.len()))
+            .and_then(|i| shells.get(i));
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.agent_tasks.close(),
             KeyCode::Up => {
                 if let Some(i) = current {
-                    self.agent_tasks.select(&rows, i.saturating_sub(1));
+                    self.agent_tasks.select(&ids, i.saturating_sub(1));
                 }
             }
             KeyCode::Down => {
                 if let Some(i) = current {
-                    self.agent_tasks.select(&rows, (i + 1).min(rows.len() - 1));
+                    self.agent_tasks.select(&ids, (i + 1).min(ids.len() - 1));
                 }
+            }
+            KeyCode::Enter if shell.is_some() => {
+                let task = shell.expect("checked");
+                let text = format!(
+                    "{}: {}",
+                    one_line(&task.name),
+                    task.last_line.as_deref().map(one_line).unwrap_or_else(|| "(no output yet)".to_string())
+                );
+                self.agent_tasks.message = Some((text, std::time::Instant::now()));
+            }
+            KeyCode::Char('x') if shell.is_some() => {
+                let task = shell.expect("checked");
+                let name = one_line(&task.name);
+                let message = match claurst_tools::monitor_tool::stop_agent_or_task(&task.id) {
+                    claurst_tools::monitor_tool::StopOutcome::Stopped(_) => format!("Stopping {name}."),
+                    claurst_tools::monitor_tool::StopOutcome::NotRunning(reason) => reason,
+                    claurst_tools::monitor_tool::StopOutcome::NotFound => format!("{name} is gone."),
+                };
+                self.agent_tasks.message = Some((message, std::time::Instant::now()));
             }
             KeyCode::Enter => {
                 if let Some(row) = current.and_then(|i| rows.get(i)) {
@@ -219,7 +289,9 @@ pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
     }
     let now = Utc::now();
     let rows = agent_task_rows(app.agents_panel.registry(), now);
-    let selected = app.agent_tasks.selected_index(&rows);
+    let shells = shell_task_rows(app.agents_panel.registry());
+    let ids = row_ids(&rows, &shells);
+    let selected = app.agent_tasks.selected_index(&ids);
     let running = rows.iter().filter(|r| !r.entry.status.is_terminal()).count();
 
     let width = 110u16.min(area.width.saturating_sub(2));
@@ -244,15 +316,14 @@ pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
     };
     let dim = Style::default().fg(Color::DarkGray);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if rows.is_empty() {
+    if rows.is_empty() && shells.is_empty() {
         lines.push(Line::from(Span::styled("  No agents in this session yet.", dim)));
     } else {
-        let viewport = (inner.height as usize).max(1);
-        let start = match selected {
-            Some(sel) if sel >= viewport => sel + 1 - viewport,
-            _ => 0,
-        };
-        for (i, row) in rows.iter().enumerate().skip(start).take(viewport) {
+        // All rows (agents, a section header, shell tasks) as lines, with
+        // the line of the selected row; then the window that shows it.
+        let mut all: Vec<Line<'static>> = Vec::new();
+        let mut selected_line = 0;
+        for (i, row) in rows.iter().enumerate() {
             let tree_row = AgentTreeRow {
                 entry: row.entry.clone(),
                 depth: 0,
@@ -263,8 +334,46 @@ pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
             if !row.in_panel {
                 line.spans.push(Span::styled("  · left the panel", dim));
             }
-            lines.push(line);
+            if is_selected {
+                selected_line = all.len();
+            }
+            all.push(line);
         }
+        if !shells.is_empty() {
+            all.push(Line::from(Span::styled(
+                format!("  Background commands ({})", shells.len()),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            for (j, task) in shells.iter().enumerate() {
+                let is_selected = selected == Some(rows.len() + j);
+                let end = task.completed_at.unwrap_or(now);
+                let line = Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        if task.running { "●" } else { "✓" },
+                        Style::default().fg(if task.running { Color::Green } else { Color::DarkGray }),
+                    ),
+                    Span::raw(" $ "),
+                    Span::raw(one_line(&task.name).chars().take(60).collect::<String>()),
+                    Span::styled(format!("  {}", task.status), dim),
+                    Span::styled(
+                        format!("  {}", crate::agents_panel::format_elapsed(end - task.started_at)),
+                        dim,
+                    ),
+                    Span::styled("  [shell]", dim),
+                ]);
+                let line = if is_selected {
+                    selected_line = all.len();
+                    line.style(Style::default().add_modifier(Modifier::REVERSED))
+                } else {
+                    line
+                };
+                all.push(line);
+            }
+        }
+        let viewport = (inner.height as usize).max(1);
+        let start = if selected_line >= viewport { selected_line + 1 - viewport } else { 0 };
+        lines.extend(all.into_iter().skip(start).take(viewport));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 
@@ -388,6 +497,37 @@ mod tests {
         assert!(app.tasks_overlay.visible);
     }
 
+    /// Final wave M3: background shell tasks (Ctrl+B'd or run_in_background
+    /// Bash) are listed in their own section; x stops one, Enter shows its
+    /// last output line.
+    #[test]
+    fn background_shell_tasks_are_listed_and_can_be_stopped() {
+        let r = Arc::new(AgentRegistry::new(DEFAULT_RETENTION));
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.agents_panel = AgentsPanelState::with_registry(r.clone());
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut task = claurst_core::tasks::BackgroundTask::new("sleep 300 && echo m3-shell".to_string());
+        task.cancel_token = Some(token.clone());
+        let id = task.id.clone();
+        let _ = claurst_core::tasks::global_registry().register(task);
+        claurst_core::tasks::global_registry().append_output(&id, "first line of m3 output");
+        app.open_agent_tasks();
+        let text = screen(&app);
+        assert!(text.contains("Background commands ("), "{text}");
+        assert!(text.contains("$ sleep 300 && echo m3-shell") && text.contains("[shell]"), "{text}");
+        // Select it (other tests' shell tasks share the process registry,
+        // so select by id rather than by counting rows).
+        assert!(shell_task_rows(&r).iter().any(|s| s.id == id));
+        app.agent_tasks.selected_id = Some(id.clone());
+        app.handle_key_event(key(KeyCode::Enter));
+        let text = screen(&app);
+        assert!(text.contains("first line of m3 output"), "{text}");
+        app.handle_key_event(key(KeyCode::Char('x')));
+        assert!(token.is_cancelled(), "x stops the shell task");
+        let text = screen(&app);
+        assert!(text.contains("Stopping sleep 300"), "{text}");
+    }
+
     #[test]
     fn tasks_lists_agents_opens_transcripts_and_stops_or_dismisses() {
         let r = Arc::new(AgentRegistry::new(DEFAULT_RETENTION));
@@ -439,7 +579,7 @@ mod tests {
         app.handle_key_event(key(KeyCode::Down));
         app.handle_key_event(key(KeyCode::Char('x')));
         assert!(r.get("fresh").is_none(), "dismissed");
-        app.handle_key_event(key(KeyCode::Down));
+        // The selection moved to its neighbour, the history row.
         app.handle_key_event(key(KeyCode::Char('x')));
         assert!(r.get_known("gone").is_none(), "history row dismissed");
         app.handle_key_event(key(KeyCode::Esc));
