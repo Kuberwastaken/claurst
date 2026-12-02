@@ -2040,7 +2040,6 @@ fn append_turn_items(
 /// the streaming path serve the committed prefix from cache and rebuild only the
 /// live tail without any risk of ghosting.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn build_message_items_range(
     app: &App,
     view: &ConversationView<'_>,
