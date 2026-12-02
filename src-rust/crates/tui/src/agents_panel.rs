@@ -381,22 +381,19 @@ pub fn one_line(text: &str) -> String {
 fn truncate(text: &str, max: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     let char_limit = max.saturating_mul(4).max(1);
-    let mut chars = text.chars();
     let mut out = String::new();
     // `out` length (bytes) at the last point where it still fit `max - 1`
     // columns, i.e. where an ellipsis can be appended.
     let mut fits_with_ellipsis = 0;
     let mut used = 0;
-    let mut count = 0;
     let mut cut = false;
-    for c in chars.by_ref() {
+    for (count, c) in text.chars().enumerate() {
         let w = c.width().unwrap_or(0);
         if used + w > max || count == char_limit {
             cut = true;
             break;
         }
         used += w;
-        count += 1;
         out.push(c);
         if used < max {
             fits_with_ellipsis = out.len();
