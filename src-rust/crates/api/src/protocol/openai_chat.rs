@@ -188,7 +188,20 @@ impl OpenAiChatDecoder {
 
         let choice = match choices.first() {
             Some(c) => c,
-            None => return false,
+            None => {
+                // The final `stream_options.include_usage` chunk of the
+                // OpenAI spec (sent by OpenAI, SGLang, vLLM) carries
+                // `"choices": []` next to the usage; without this its usage
+                // was dropped and token counts stayed at zero.
+                if let Some(usage_val) = chunk_json.get("usage").filter(|u| u.is_object()) {
+                    let usage = OpenAiProvider::parse_usage_pub(Some(usage_val));
+                    out.push(StreamEvent::MessageDelta {
+                        stop_reason: None,
+                        usage: Some(usage),
+                    });
+                }
+                return false;
+            }
         };
 
         let delta = match choice.get("delta") {
@@ -593,6 +606,35 @@ mod tests {
             out.as_slice(),
             [StreamEvent::MessageDelta { stop_reason: None, usage: Some(_) }]
         ));
+    }
+
+    /// The spec's final usage chunk has `"choices": []`; its usage must not be
+    /// dropped (it is the only usage SGLang / vLLM / OpenAI stream).
+    #[test]
+    fn usage_chunk_with_empty_choices_yields_message_delta() {
+        let mut d = OpenAiChatDecoder::new(None);
+        let mut out = Vec::new();
+        d.feed_line(
+            r#"data: {"id":"c","model":"m","choices":[{"delta":{"content":"x"}}]}"#,
+            &mut out,
+        );
+        out.clear();
+        let stop = d.feed_line(
+            r#"data: {"id":"c","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}"#,
+            &mut out,
+        );
+        assert!(!stop);
+        match out.as_slice() {
+            [StreamEvent::MessageDelta { stop_reason: None, usage: Some(u) }] => {
+                assert_eq!(u.input_tokens, 12);
+                assert_eq!(u.output_tokens, 8);
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+        // An empty-choices chunk without usage still yields nothing.
+        out.clear();
+        d.feed_line(r#"data: {"id":"c","choices":[],"usage":null}"#, &mut out);
+        assert!(out.is_empty());
     }
 
     /// SSE line carrying `content` as a delta.
