@@ -6007,6 +6007,15 @@ pub mod cost {
         subscription: AtomicBool,
         /// Tracker that also receives every `add_usage` (see [`Self::child_of`]).
         parent: Option<Arc<CostTracker>>,
+        /// The tracker's own usage (not forwarded from children): the part
+        /// priced at this tracker's own rate.
+        own_input_tokens: AtomicU64,
+        own_output_tokens: AtomicU64,
+        own_cache_creation_tokens: AtomicU64,
+        own_cache_read_tokens: AtomicU64,
+        /// Cost of usage forwarded from child trackers, each priced at the
+        /// child's own rate when it was added (USD).
+        children_cost: parking_lot::Mutex<f64>,
     }
 
     impl CostTracker {
@@ -6015,9 +6024,12 @@ pub mod cost {
         }
 
         /// A tracker for one sub-agent: it counts that agent's own usage and
-        /// forwards every `add_usage` to `parent`, so session totals stay
-        /// exactly as before. Pricing and subscription are set on the child
-        /// separately (they default to unknown / per-token).
+        /// forwards every `add_usage` to `parent`, so session token totals
+        /// stay exactly as before. Pricing and subscription are set on the
+        /// child separately (they default to unknown / per-token). The
+        /// parent receives the child's tokens and the child's cost priced at
+        /// the child's own rate, so a parent's cost never re-prices a child's
+        /// tokens at the parent's model rate.
         pub fn child_of(parent: Arc<CostTracker>) -> Arc<Self> {
             Arc::new(Self {
                 parent: Some(parent),
@@ -6067,18 +6079,55 @@ pub mod cost {
             cache_creation: u64,
             cache_read: u64
         ) {
+            self.add_totals(input, output, cache_creation, cache_read);
+            self.own_input_tokens.fetch_add(input, Ordering::Relaxed);
+            self.own_output_tokens.fetch_add(output, Ordering::Relaxed);
+            self.own_cache_creation_tokens
+                .fetch_add(cache_creation, Ordering::Relaxed);
+            self.own_cache_read_tokens
+                .fetch_add(cache_read, Ordering::Relaxed);
+            if let Some(parent) = &self.parent {
+                let cost = self.priced(
+                    input as f64,
+                    output as f64,
+                    cache_creation as f64,
+                    cache_read as f64,
+                );
+                parent.add_child_usage(input, output, cache_creation, cache_read, cost);
+            }
+        }
+
+        fn add_totals(&self, input: u64, output: u64, cache_creation: u64, cache_read: u64) {
             self.input_tokens.fetch_add(input, Ordering::Relaxed);
             self.output_tokens.fetch_add(output, Ordering::Relaxed);
             self.cache_creation_tokens
                 .fetch_add(cache_creation, Ordering::Relaxed);
             self.cache_read_tokens
                 .fetch_add(cache_read, Ordering::Relaxed);
+        }
+
+        /// Usage a child tracker forwarded: counted in the totals, and its
+        /// already-priced `cost` added as is; both passed further up.
+        fn add_child_usage(
+            &self,
+            input: u64,
+            output: u64,
+            cache_creation: u64,
+            cache_read: u64,
+            cost: f64,
+        ) {
+            self.add_totals(input, output, cache_creation, cache_read);
+            if cost != 0.0 {
+                *self.children_cost.lock() += cost;
+            }
             if let Some(parent) = &self.parent {
-                parent.add_usage(input, output, cache_creation, cache_read);
+                parent.add_child_usage(input, output, cache_creation, cache_read, cost);
             }
         }
 
-        pub fn total_cost_usd(&self) -> f64 {
+        /// `tokens` priced at this tracker's own rate: zero on a subscription
+        /// or without a known price (issue #499).
+        fn priced(&self, input: f64, output: f64, cache_creation: f64, cache_read: f64) -> f64 {
             if self.is_subscription() {
                 return 0.0;
             }
@@ -6087,16 +6136,23 @@ pub mod cost {
                 // than guessing a per-token rate (issue #499).
                 return 0.0;
             };
-            let input = self.input_tokens.load(Ordering::Relaxed) as f64;
-            let output = self.output_tokens.load(Ordering::Relaxed) as f64;
-            let cache_creation = self.cache_creation_tokens.load(Ordering::Relaxed) as f64;
-            let cache_read = self.cache_read_tokens.load(Ordering::Relaxed) as f64;
-
             (input * pricing.input_per_mtk
                 + output * pricing.output_per_mtk
                 + cache_creation * pricing.cache_creation_per_mtk
                 + cache_read * pricing.cache_read_per_mtk)
                 / 1_000_000.0
+        }
+
+        /// Cost of this tracker's own usage at its own rate, plus the cost
+        /// child trackers forwarded (each priced at the child's rate).
+        pub fn total_cost_usd(&self) -> f64 {
+            let own = self.priced(
+                self.own_input_tokens.load(Ordering::Relaxed) as f64,
+                self.own_output_tokens.load(Ordering::Relaxed) as f64,
+                self.own_cache_creation_tokens.load(Ordering::Relaxed) as f64,
+                self.own_cache_read_tokens.load(Ordering::Relaxed) as f64,
+            );
+            own + *self.children_cost.lock()
         }
 
         pub fn total_tokens(&self) -> u64 {
@@ -7740,6 +7796,43 @@ mod tests {
         assert_eq!(parent.output_tokens(), 1_000_001);
         assert_eq!(parent.cache_creation_tokens(), 5);
         assert_eq!(parent.cache_read_tokens(), 7);
+    }
+
+    /// R2: a parent's cost prices its own tokens at its own rate and its
+    /// children's tokens at each child's rate (forwarded through every
+    /// level), never re-pricing a child's tokens at the parent's rate.
+    #[test]
+    fn parent_cost_prices_children_at_their_own_rates() {
+        let session = CostTracker::new();
+        session.set_pricing(Some(cost::ModelPricing::OPUS));
+        let parent = CostTracker::child_of(session.clone());
+        parent.set_pricing(Some(cost::ModelPricing::SONNET));
+        let haiku_child = CostTracker::child_of(parent.clone());
+        haiku_child.set_pricing(Some(cost::ModelPricing::HAIKU));
+        let subscription_child = CostTracker::child_of(parent.clone());
+        subscription_child.set_subscription(true);
+        subscription_child.set_pricing(Some(cost::ModelPricing::OPUS));
+        let unknown_grandchild = CostTracker::child_of(haiku_child.clone());
+
+        parent.add_usage(1_000_000, 0, 0, 0); // $3 at Sonnet
+        haiku_child.add_usage(1_000_000, 1_000_000, 0, 0); // $0.80 + $4 at Haiku
+        subscription_child.add_usage(5_000_000, 0, 0, 0); // $0: subscription
+        unknown_grandchild.add_usage(2_000_000, 0, 0, 0); // $0: no known price
+
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(haiku_child.total_cost_usd(), 4.80), "{}", haiku_child.total_cost_usd());
+        assert!(close(subscription_child.total_cost_usd(), 0.0));
+        assert!(close(parent.total_cost_usd(), 3.0 + 4.80), "{}", parent.total_cost_usd());
+        // The old behaviour would have priced 9M input + 1M output at Sonnet.
+        assert!(!close(parent.total_cost_usd(), (9.0 * 3.0) + 15.0));
+        assert!(close(session.total_cost_usd(), 7.80), "session counts each child at its rate");
+        assert_eq!(parent.input_tokens(), 9_000_000, "token totals still include the subtree");
+        assert_eq!(session.input_tokens(), 9_000_000);
+        assert_eq!(session.output_tokens(), 1_000_000);
+
+        // The session's own usage is still priced at the session's rate.
+        session.add_usage(1_000_000, 0, 0, 0);
+        assert!(close(session.total_cost_usd(), 7.80 + 15.0));
     }
 
     #[test]
