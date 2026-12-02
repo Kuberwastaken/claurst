@@ -1483,15 +1483,20 @@ pub async fn run_query_loop(
                                                 merge_provider_stream_usage(&mut usage, u);
                                             }
                                             claurst_api::StreamEvent::MessageDelta { stop_reason, usage: u } => {
-                                                stop_str = match stop_reason {
-                                                    Some(claurst_api::provider_types::StopReason::ToolUse) => "tool_use".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::MaxTokens) => "max_tokens".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::StopSequence) => "stop_sequence".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::ContentFiltered) => "content_filtered".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::EndTurn) => "end_turn".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::Other(s)) => s.clone(),
-                                                    None => "end_turn".to_string(),
-                                                };
+                                                // A delta without a stop reason only carries usage
+                                                // (e.g. the OpenAI `include_usage` chunk that follows
+                                                // the finish chunk): keep the stop reason already
+                                                // seen, which defaults to "end_turn".
+                                                if let Some(reason) = stop_reason {
+                                                    stop_str = match reason {
+                                                        claurst_api::provider_types::StopReason::ToolUse => "tool_use".to_string(),
+                                                        claurst_api::provider_types::StopReason::MaxTokens => "max_tokens".to_string(),
+                                                        claurst_api::provider_types::StopReason::StopSequence => "stop_sequence".to_string(),
+                                                        claurst_api::provider_types::StopReason::ContentFiltered => "content_filtered".to_string(),
+                                                        claurst_api::provider_types::StopReason::EndTurn => "end_turn".to_string(),
+                                                        claurst_api::provider_types::StopReason::Other(s) => s.clone(),
+                                                    };
+                                                }
                                                 if let Some(u) = u {
                                                     merge_provider_stream_usage(&mut usage, u);
                                                 }
@@ -4762,6 +4767,98 @@ mod tests {
 
     fn server_error(status: u16) -> claurst_api::ProviderError {
         claurst_api::parse_error_response(status, "upstream unavailable", &pid_scripted())
+    }
+
+    /// A finish chunk followed by the OpenAI `include_usage` chunk: the
+    /// usage-only delta (no stop reason) must not overwrite the real stop.
+    fn turn_then_usage_chunk(
+        stop: claurst_api::provider_types::StopReason,
+    ) -> Vec<Result<claurst_api::StreamEvent, claurst_api::ProviderError>> {
+        use claurst_api::StreamEvent;
+        vec![
+            Ok(StreamEvent::MessageStart {
+                id: uuid::Uuid::new_v4().to_string(),
+                model: "mock-model".to_string(),
+                usage: UsageInfo::default(),
+            }),
+            Ok(StreamEvent::TextDelta {
+                index: 0,
+                text: "partial answer".to_string(),
+            }),
+            Ok(StreamEvent::MessageDelta {
+                stop_reason: Some(stop),
+                usage: None,
+            }),
+            Ok(StreamEvent::MessageDelta {
+                stop_reason: None,
+                usage: Some(UsageInfo {
+                    input_tokens: 12,
+                    output_tokens: 8,
+                    ..Default::default()
+                }),
+            }),
+            Ok(StreamEvent::MessageStop),
+        ]
+    }
+
+    fn turn_completes(run: &ScriptedRun) -> Vec<(String, Option<UsageInfo>)> {
+        run.events
+            .iter()
+            .filter_map(|e| match e {
+                QueryEvent::TurnComplete { stop_reason, usage, .. } => {
+                    Some((stop_reason.clone(), usage.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn usage_only_delta_keeps_max_tokens_stop_reason() {
+        use claurst_api::provider_types::StopReason;
+        let run = drive_scripted_with(
+            vec![ScriptStep::Stream(turn_then_usage_chunk(StopReason::MaxTokens))],
+            0,
+            noop_tools(),
+            Some(1),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await;
+        let turns = turn_completes(&run);
+        let (first_stop, first_usage) = turns.first().expect("a TurnComplete").clone();
+        // The TUI's auto-poke only fires on "end_turn"
+        // (`check_auto_poke`, see test_check_auto_poke_ignores_abort_and_max_tokens);
+        // a truncated turn must report max_tokens.
+        assert_eq!(first_stop, "max_tokens", "events: {:?}", run.events);
+        let usage = first_usage.expect("usage reported");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 8), "usage still merged");
+    }
+
+    #[tokio::test]
+    async fn usage_only_delta_keeps_content_filtered_and_end_turn() {
+        use claurst_api::provider_types::StopReason;
+        let run = drive_scripted(
+            vec![ScriptStep::Stream(turn_then_usage_chunk(StopReason::ContentFiltered))],
+            0,
+            noop_tools(),
+        )
+        .await;
+        assert_eq!(turn_completes(&run).first().unwrap().0, "content_filtered");
+
+        let run = drive_scripted(
+            vec![ScriptStep::Stream(turn_then_usage_chunk(StopReason::EndTurn))],
+            0,
+            noop_tools(),
+        )
+        .await;
+        assert!(matches!(run.outcome, QueryOutcome::EndTurn { .. }));
+        let turns = turn_completes(&run);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].0, "end_turn");
+        let usage = turns[0].1.clone().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 8));
     }
 
     #[tokio::test]
