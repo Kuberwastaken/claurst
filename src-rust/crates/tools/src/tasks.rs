@@ -1061,6 +1061,52 @@ mod tests {
         assert_eq!(winners.len(), 1, "one owner for the task: {winners:?}");
     }
 
+    /// Final wave R5: truly concurrent claims. Eight OS threads (each with
+    /// its own runtime, all released at once by a barrier) claim the same
+    /// free task as eight different agents, 200 times over: every time,
+    /// exactly one claim succeeds and the task's owner is that winner.
+    #[test]
+    fn concurrent_claims_from_threads_have_exactly_one_winner() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
+        let agents: Vec<String> = (0..THREADS).map(|i| format!("race-{i}@r5")).collect();
+        for (i, id) in agents.iter().enumerate() {
+            member(id, &format!("racer {i}"), "r5-team");
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for round in 0..ROUNDS {
+            let free = rt.block_on(create(None, json!({"subject": format!("r5 race {round}"), "description": "d"})));
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let handles: Vec<_> = agents
+                .iter()
+                .cloned()
+                .map(|agent| {
+                    let (free, barrier) = (free.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                        barrier.wait();
+                        let r = rt.block_on(run_as(
+                            &agent,
+                            &TaskUpdateTool,
+                            json!({"task_id": free, "status": "in_progress"}),
+                        ));
+                        (agent, !r.is_error)
+                    })
+                })
+                .collect();
+            let winners: Vec<String> = handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|(_, won)| *won)
+                .map(|(agent, _)| agent)
+                .collect();
+            assert_eq!(winners.len(), 1, "round {round}: winners {winners:?}");
+            let t = task(&free);
+            assert_eq!(t.owner.as_deref(), Some(winners[0].as_str()), "round {round}: the winner owns it");
+            assert_eq!(t.status, TaskStatus::InProgress);
+        }
+    }
+
     #[tokio::test]
     async fn owners_resolve_dependencies_link_both_ways_and_bad_ids_are_refused() {
         member("own-1@green", "Gus", "green-own");
