@@ -292,9 +292,43 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
-/// First non-blank line of `text`, trimmed, with control characters
-/// (tabs, escapes, stray carriage returns) turned into spaces, so agent
-/// names and error texts cannot break a panel row.
+/// `true` for Unicode General_Category=Cf (format) characters: bidi
+/// embeddings/overrides/isolates (U+202A–U+202E, U+2066–U+2069), zero-width
+/// space/joiners and LRM/RLM (U+200B–U+200F), word joiner and invisible
+/// operators, BOM (U+FEFF), interlinear annotation, tags, and the rest of
+/// the Cf set (Unicode 15.1). They are invisible or reorder the text around
+/// them, so text from the model could make a row lie about what it shows.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Make agent-supplied text (names, activities, errors; possibly model
+/// output) safe for one panel row: the first non-blank line, trimmed,
+/// with control characters (Cc) turned into spaces and format characters
+/// (Cf: bidi overrides, zero-width characters, BOM, ...) dropped.
 pub fn one_line(text: &str) -> String {
     let line = text
         .lines()
@@ -302,18 +336,33 @@ pub fn one_line(text: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("");
     line.chars()
+        .filter(|&c| !is_format_char(c))
         .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
+/// Cut `text` to at most `max` terminal columns (by display width, so wide
+/// CJK/emoji characters count double), ending in `…` when cut.
 fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
-        cut.push('…');
-        cut
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if text.width() <= max {
+        return text.to_string();
     }
+    let budget = max.saturating_sub(1);
+    let mut cut = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        cut.push(c);
+    }
+    cut.push('…');
+    cut
 }
 
 fn status_glyph(status: &AgentStatus) -> (&'static str, Color) {
@@ -429,7 +478,7 @@ pub fn active_agent_infos(rows: &[AgentTreeRow]) -> Vec<AgentInfo> {
             let e = &row.entry;
             AgentInfo {
                 id: e.id.clone(),
-                name: e.name.clone(),
+                name: one_line(&e.name),
                 status: match &e.status {
                     AgentStatus::Running => MenuAgentStatus::Running,
                     AgentStatus::Waiting => MenuAgentStatus::WaitingForTool,
@@ -443,11 +492,11 @@ pub fn active_agent_infos(rows: &[AgentTreeRow]) -> Vec<AgentInfo> {
                 },
                 turns_completed: e.turns,
                 is_coordinator: false,
-                last_output: Some(
+                last_output: Some(one_line(
                     e.result_preview
-                        .clone()
-                        .unwrap_or_else(|| activity_text(e)),
-                ),
+                        .as_deref()
+                        .unwrap_or(&activity_text(e)),
+                )),
                 agent_role: AgentRole::Normal,
                 model_name: (!e.model.is_empty()).then(|| e.model.clone()),
                 cost_usd: e.usage().cost_usd,
@@ -1008,8 +1057,41 @@ mod tests {
         let lines = render_rows(&state, t0() + Duration::seconds(3), 100);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0], " ✗ fix the parser  failed: API error 400:  2s  0 tokens");
-        assert_eq!(one_line("\r\n\x1b[31mred"), " [31mred");
+        assert_eq!(one_line("\r\n\x1b[31mred"), "[31mred", "escape becomes a space, then trimmed");
         assert_eq!(one_line(""), "");
+    }
+
+    /// Agent names come from model output: bidi overrides and zero-width
+    /// characters must not reach the screen, and widths stay exact.
+    #[test]
+    fn format_characters_are_stripped_from_rows() {
+        use unicode_width::UnicodeWidthStr;
+        let r = registry();
+        r.register_at(
+            AgentSpec::new("s", "evil\u{202E}txt.exe\u{200B}\u{2066}x\u{2069}\u{FEFF}", AgentKind::Sync),
+            CostTracker::new(),
+            t0(),
+        );
+        r.set_activity("s", AgentActivity::Tool("Ba\u{200D}sh\u{200F}".into()));
+        let state = AgentsPanelState::with_registry(r.clone());
+        let lines = render_rows(&state, t0() + Duration::seconds(1), 100);
+        let expected = " ● eviltxt.exex  Bash  1s  0 tokens";
+        assert_eq!(lines[0], expected);
+        for bad in ['\u{202E}', '\u{200B}', '\u{2066}', '\u{2069}', '\u{FEFF}', '\u{200D}', '\u{200F}'] {
+            assert!(!lines[0].contains(bad), "{bad:?} reached the row");
+        }
+        assert_eq!(lines[0].width(), expected.width());
+        assert_eq!(expected.width(), expected.chars().count());
+
+        // The /agents "Active now" rows get the same treatment.
+        let infos = active_agent_infos(&r.tree(t0()));
+        assert_eq!(infos[0].name, "eviltxt.exex");
+        assert_eq!(infos[0].last_output.as_deref(), Some("Bash"));
+
+        assert!(is_format_char('\u{00AD}') && is_format_char('\u{E0041}'));
+        assert!(!is_format_char('a') && !is_format_char('é') && !is_format_char('漢'));
+        // Wide characters are cut by display width.
+        assert_eq!(truncate("漢字漢字", 5), "漢字…");
     }
 
     #[test]
