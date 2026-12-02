@@ -49,13 +49,47 @@ impl SlashCommand for PlanCommand {
 impl SlashCommand for TasksCommand {
     fn name(&self) -> &str { "tasks" }
     fn aliases(&self) -> Vec<&str> { vec!["bashes"] }
-    fn description(&self) -> &str { "List and manage background tasks" }
+    fn description(&self) -> &str { "List the session's agents (running and finished): open, stop or dismiss them" }
 
+    /// The TUI opens its live agent list for /tasks (and suppresses this
+    /// text); elsewhere (headless, ACP) the same list is printed. Nothing
+    /// is sent to the model.
     async fn execute(&self, _args: &str, _ctx: &mut CommandContext) -> CommandResult {
-        CommandResult::UserMessage(
-            "Please list all current tasks using the TaskList tool and show their status.".to_string()
-        )
+        CommandResult::Message(agents_listing(&claurst_core::agent_registry::global_agent_registry()))
     }
+}
+
+/// The text form of `/tasks`: one line per agent the registry knows,
+/// running ones first.
+pub fn agents_listing(registry: &claurst_core::agent_registry::AgentRegistry) -> String {
+    let mut agents = registry.known();
+    if agents.is_empty() {
+        return "No agents in this session yet.".to_string();
+    }
+    agents.sort_by(|a, b| {
+        a.status
+            .is_terminal()
+            .cmp(&b.status.is_terminal())
+            .then_with(|| a.started_at.cmp(&b.started_at))
+    });
+    let now = chrono::Utc::now();
+    let mut out = String::from("Agents:\n");
+    for e in agents {
+        let state = if e.status.is_terminal() {
+            e.status.to_string()
+        } else {
+            format!("{} · {}", e.status.label(), e.activity)
+        };
+        out.push_str(&format!(
+            "  {} ({})  {}  {}s  {} tokens\n",
+            e.name,
+            e.id,
+            state.lines().next().unwrap_or_default(),
+            e.elapsed(now).num_seconds().max(0),
+            e.usage().total_tokens()
+        ));
+    }
+    out.trim_end().to_string()
 }
 
 // ---- /session ------------------------------------------------------------

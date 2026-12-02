@@ -729,6 +729,11 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         render_tasks_overlay(frame, &app.tasks_overlay, size);
     }
 
+    // `/tasks` agent list
+    if app.agent_tasks.visible {
+        crate::agent_tasks_view::render_agent_tasks(frame, app, size);
+    }
+
     // New help overlay
     if app.help_overlay.visible {
         render_help_overlay(frame, &app.help_overlay, size);
@@ -1669,7 +1674,8 @@ fn agent_transcript_items(
     view: &crate::agent_view::AgentViewState,
     width: u16,
 ) -> Vec<RenderedLineItem> {
-    let entry = app.agents_panel.registry().get(&view.agent_id);
+    // A live entry, or the history row of an agent that left the panel.
+    let entry = app.agents_panel.registry().get_known(&view.agent_id);
     let dim = Style::default().fg(Color::DarkGray);
     let mut items = Vec::new();
 
@@ -2913,7 +2919,7 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             let status = app
                 .agents_panel
                 .registry()
-                .get(&view.agent_id)
+                .get_known(&view.agent_id)
                 .map(|e| e.status.label().to_string())
                 .unwrap_or_else(|| "not listed".to_string());
             Line::from(vec![

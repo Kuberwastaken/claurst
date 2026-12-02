@@ -1,0 +1,369 @@
+//! `/tasks`: the live list of the session's agents (Claude Code's /tasks).
+//!
+//! Lists every agent the registry knows: running ones first (oldest first),
+//! then finished ones, newest first, including those that already left the
+//! panel after their 30 s (the registry keeps a bounded history of them).
+//! Each row reads like a panel row (status, name, activity, elapsed, tokens,
+//! kind); rows that left the panel say so.
+//!
+//! Keys: Up/Down select, Enter opens the agent's live transcript view (see
+//! `agent_view.rs`; a message typed there resumes a finished agent), `x`
+//! stops a running agent or dismisses a finished row, Esc / q closes. It
+//! opens at once, also while the main session's turn is running.
+
+use crate::agents_panel::{one_line, row_line};
+use crate::app::App;
+use crate::notifications::NotificationKind;
+use crate::overlays::centered_rect;
+use chrono::{DateTime, Utc};
+use claurst_core::agent_registry::{AgentEntry, AgentRegistry, AgentTreeRow};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::Frame;
+
+/// One row of the list.
+#[derive(Debug, Clone)]
+pub struct AgentTaskRow {
+    pub entry: AgentEntry,
+    /// Still in the live registry (shown in the panel while running and for
+    /// its retention after the end); `false`: it left the panel.
+    pub in_panel: bool,
+}
+
+/// The rows to show: running agents first (oldest first), then finished
+/// ones, newest end first.
+pub fn agent_task_rows(registry: &AgentRegistry, now: DateTime<Utc>) -> Vec<AgentTaskRow> {
+    let live: std::collections::HashSet<String> =
+        registry.snapshot().into_iter().map(|e| e.id).collect();
+    let mut rows: Vec<AgentTaskRow> = registry
+        .known()
+        .into_iter()
+        .map(|entry| AgentTaskRow {
+            in_panel: live.contains(&entry.id),
+            entry,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let a_done = a.entry.status.is_terminal();
+        let b_done = b.entry.status.is_terminal();
+        a_done.cmp(&b_done).then_with(|| {
+            if a_done {
+                let end = |r: &AgentTaskRow| r.entry.ended_at.unwrap_or(now);
+                end(b).cmp(&end(a))
+            } else {
+                a.entry.started_at.cmp(&b.entry.started_at)
+            }
+        })
+        .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+    rows
+}
+
+/// State of the `/tasks` list.
+#[derive(Debug, Default)]
+pub struct AgentTasksView {
+    pub visible: bool,
+    /// The selected agent (selection follows the agent, not the row).
+    selected_id: Option<String>,
+    /// Row of the selection when last resolved (a neighbour is selected
+    /// when that agent goes away).
+    last_index: usize,
+}
+
+impl AgentTasksView {
+    pub fn open(&mut self) {
+        self.visible = true;
+        self.selected_id = None;
+        self.last_index = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.visible = false;
+    }
+
+    /// The selected row's index in `rows`.
+    pub fn selected_index(&self, rows: &[AgentTaskRow]) -> Option<usize> {
+        if rows.is_empty() {
+            return None;
+        }
+        self.selected_id
+            .as_deref()
+            .and_then(|id| rows.iter().position(|r| r.entry.id == id))
+            .or(Some(self.last_index.min(rows.len() - 1)))
+    }
+
+    fn select(&mut self, rows: &[AgentTaskRow], index: usize) {
+        if let Some(row) = rows.get(index) {
+            self.selected_id = Some(row.entry.id.clone());
+            self.last_index = index;
+        }
+    }
+}
+
+impl App {
+    /// `/tasks` (alias `/bashes`): open the agent list. Works while a turn
+    /// is running (see [`App::run_immediate_slash_command`]).
+    pub fn open_agent_tasks(&mut self) {
+        self.close_agent_view();
+        self.agents_panel.blur();
+        self.agent_tasks.open();
+    }
+
+    /// Slash commands that act at once even while the main session's turn
+    /// is running (other slash commands wait for the turn to end). Returns
+    /// `true` when `input` was such a command and it ran.
+    pub fn run_immediate_slash_command(&mut self, input: &str) -> bool {
+        let Some(rest) = input.trim_start().strip_prefix('/') else {
+            return false;
+        };
+        let name = rest.split_whitespace().next().unwrap_or_default();
+        match name {
+            "tasks" | "bashes" => {
+                self.open_agent_tasks();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keys of the open `/tasks` list. Returns `true` when consumed; keys
+    /// with Ctrl/Alt (Ctrl+C, …) are left to the global handlers.
+    pub fn handle_agent_tasks_key(&mut self, key: KeyEvent) -> bool {
+        if !self.agent_tasks.visible
+            || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        let registry = self.agents_panel.registry().clone();
+        let rows = agent_task_rows(&registry, Utc::now());
+        let current = self.agent_tasks.selected_index(&rows);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.agent_tasks.close(),
+            KeyCode::Up => {
+                if let Some(i) = current {
+                    self.agent_tasks.select(&rows, i.saturating_sub(1));
+                }
+            }
+            KeyCode::Down => {
+                if let Some(i) = current {
+                    self.agent_tasks.select(&rows, (i + 1).min(rows.len() - 1));
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(row) = current.and_then(|i| rows.get(i)) {
+                    let id = row.entry.id.clone();
+                    self.agent_tasks.close();
+                    if !self.open_agent_view(&id) {
+                        // No live transcript (an old row): stay in the list.
+                        self.agent_tasks.open();
+                        self.agent_tasks.selected_id = Some(id);
+                    }
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(row) = current.and_then(|i| rows.get(i)) {
+                    let (id, name) = (row.entry.id.clone(), one_line(&row.entry.name));
+                    let message = if !row.entry.status.is_terminal() {
+                        if registry.cancel(&id) {
+                            format!("Stopping {name}.")
+                        } else {
+                            format!("{name} cannot be stopped from here.")
+                        }
+                    } else if row.in_panel {
+                        registry.dismiss(&id);
+                        format!("Dismissed {name}.")
+                    } else {
+                        registry.forget(&id);
+                        format!("Dismissed {name}.")
+                    };
+                    self.push_notification(NotificationKind::Info, message, Some(4));
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+/// Draw the `/tasks` list over the screen.
+pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
+    if !app.agent_tasks.visible {
+        return;
+    }
+    let now = Utc::now();
+    let rows = agent_task_rows(app.agents_panel.registry(), now);
+    let selected = app.agent_tasks.selected_index(&rows);
+    let running = rows.iter().filter(|r| !r.entry.status.is_terminal()).count();
+
+    let width = 110u16.min(area.width.saturating_sub(2));
+    let height = 24u16.min(area.height.saturating_sub(2));
+    let dialog = centered_rect(width, height, area);
+    frame.render_widget(Clear, dialog);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(
+            " Agents ({} running, {} finished) ",
+            running,
+            rows.len() - running
+        ))
+        .border_style(Style::default().fg(Color::Cyan));
+    frame.render_widget(block, dialog);
+
+    let inner = Rect {
+        x: dialog.x + 1,
+        y: dialog.y + 1,
+        width: dialog.width.saturating_sub(2),
+        height: dialog.height.saturating_sub(3),
+    };
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled("  No agents in this session yet.", dim)));
+    } else {
+        let viewport = (inner.height as usize).max(1);
+        let start = match selected {
+            Some(sel) if sel >= viewport => sel + 1 - viewport,
+            _ => 0,
+        };
+        for (i, row) in rows.iter().enumerate().skip(start).take(viewport) {
+            let tree_row = AgentTreeRow {
+                entry: row.entry.clone(),
+                depth: 0,
+                child_count: 0,
+            };
+            let is_selected = selected == Some(i);
+            let mut line = row_line(&tree_row, now, is_selected);
+            if !row.in_panel {
+                line.spans.push(Span::styled("  · left the panel", dim));
+            }
+            lines.push(line);
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    let hint_area = Rect {
+        x: dialog.x + 1,
+        y: dialog.y + dialog.height.saturating_sub(2),
+        width: dialog.width.saturating_sub(2),
+        height: 1,
+    };
+    let key = Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD);
+    let hint = Line::from(vec![
+        Span::styled("↑↓ ", key),
+        Span::raw("select  "),
+        Span::styled("enter ", key),
+        Span::raw("open transcript  "),
+        Span::styled("x ", key),
+        Span::raw("stop / dismiss  "),
+        Span::styled("esc ", key),
+        Span::raw("close"),
+    ]);
+    frame.render_widget(Paragraph::new(hint), hint_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents_panel::AgentsPanelState;
+    use claurst_core::agent_registry::{AgentKind, AgentSpec, AgentStatus, DEFAULT_RETENTION};
+    use claurst_core::config::Config;
+    use claurst_core::cost::CostTracker;
+    use claurst_query::AgentSession;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::sync::Arc;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn agent(r: &Arc<AgentRegistry>, id: &str, name: &str) -> Arc<AgentSession> {
+        let spec = AgentSpec::new(id, name, AgentKind::Background);
+        let tracker = CostTracker::new();
+        let session = AgentSession::new(r.clone(), spec.clone(), tracker.clone(), "the task");
+        r.register(spec, tracker);
+        session.attach();
+        session
+    }
+
+    /// /tasks lists running agents and finished ones, including those that
+    /// left the panel; Enter opens the transcript view; x stops a running
+    /// agent and dismisses finished rows; it opens immediately (also mid-turn).
+    #[test]
+    fn tasks_lists_agents_opens_transcripts_and_stops_or_dismisses() {
+        let r = Arc::new(AgentRegistry::new(DEFAULT_RETENTION));
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.agents_panel = AgentsPanelState::with_registry(r.clone());
+
+        // An agent that finished long ago and left the panel.
+        agent(&r, "gone", "early bird");
+        r.finish("gone", AgentStatus::Done, Some("all done".into()));
+        r.prune_expired(Utc::now() + DEFAULT_RETENTION + chrono::Duration::seconds(5));
+        assert!(app.agents_panel.rows(Utc::now()).is_empty(), "not in the panel any more");
+        // A running agent, and one that just finished.
+        agent(&r, "busy", "busy bee");
+        let token = tokio_util::sync::CancellationToken::new();
+        r.set_cancel_token("busy", token.clone());
+        agent(&r, "fresh", "fresh finish");
+        r.finish("fresh", AgentStatus::Done, None);
+
+        app.is_streaming = true; // a main turn is running
+        assert!(app.run_immediate_slash_command("/tasks"));
+        assert!(app.agent_tasks.visible);
+        assert!(!app.run_immediate_slash_command("/compact"));
+        let text = screen(&app);
+        assert!(text.contains("Agents (1 running, 2 finished)"), "{text}");
+        let row = |needle: &str| {
+            text.lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing:\n{text}"))
+        };
+        assert!(row("busy bee") < row("fresh finish") && row("fresh finish") < row("early bird"), "{text}");
+        assert!(text.lines().nth(row("early bird")).unwrap().contains("left the panel"), "{text}");
+
+        // x on the running row stops it (its token), the row stays.
+        app.handle_key_event(key(KeyCode::Char('x')));
+        assert!(token.is_cancelled());
+        // Down twice to the old agent; Enter opens its transcript view.
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Enter));
+        assert!(!app.agent_tasks.visible);
+        assert_eq!(app.agent_view().map(|v| v.agent_id.as_str()), Some("gone"));
+        app.close_agent_view();
+
+        // Back in /tasks: x dismisses the finished rows (live and history).
+        app.open_agent_tasks();
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Char('x')));
+        assert!(r.get("fresh").is_none(), "dismissed");
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_key_event(key(KeyCode::Char('x')));
+        assert!(r.get_known("gone").is_none(), "history row dismissed");
+        app.handle_key_event(key(KeyCode::Esc));
+        assert!(!app.agent_tasks.visible);
+    }
+}

@@ -157,7 +157,7 @@ fn calling_agent() -> Option<(String, String, Option<String>)> {
 pub fn resolve_owner(owner: &str) -> (String, Option<String>) {
     let owner = owner.trim();
     let registry = claurst_core::agent_registry::global_agent_registry();
-    let known = registry.snapshot();
+    let known = registry.known();
     known
         .iter()
         .find(|e| e.id == owner)

@@ -2723,6 +2723,10 @@ async fn run_interactive(
                         if prompt_dispatch::try_bang(&mut app, &input) {
                             continue;
                         }
+                        // `/tasks` opens the agent list at once, mid-turn too.
+                        if app.run_immediate_slash_command(&input) {
+                            continue;
+                        }
                         if input.starts_with('/') {
                             app.queued_messages.push_back(input);
                         } else if !input.is_empty() {

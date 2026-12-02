@@ -128,6 +128,8 @@ pub mod agents_view;
 pub mod agents_panel;
 /// Live view of one sub-agent (transcript, messaging, interrupt).
 pub mod agent_view;
+/// `/tasks`: the live list of the session's agents.
+pub mod agent_tasks_view;
 /// Stats dialog with token usage and cost charts.
 pub mod stats_dialog;
 /// MCP server management UI.

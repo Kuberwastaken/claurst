@@ -114,7 +114,7 @@ fn owner_label(task: &claurst_tools::Task) -> Option<String> {
             .clone()
             .or_else(|| {
                 claurst_core::agent_registry::global_agent_registry()
-                    .get(owner)
+                    .get_known(owner)
                     .map(|e| e.name)
             })
             .unwrap_or_else(|| owner.to_string()),

@@ -92,8 +92,10 @@ fn valid_names(entries: &[AgentEntry]) -> String {
 /// one is preferred; several running ones are ambiguous (use the id).
 pub fn resolve_recipient(registry: &AgentRegistry, to: &str, sender: Option<&str>) -> Recipient {
     let to = to.trim();
+    // Live agents and those that already left the panel (a message
+    // resumes a finished agent while its session is kept).
     let candidates: Vec<AgentEntry> = registry
-        .snapshot()
+        .known()
         .into_iter()
         .filter(|e| Some(e.id.as_str()) != sender)
         .collect();

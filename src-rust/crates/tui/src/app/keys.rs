@@ -936,6 +936,11 @@ impl App {
             return false;
         }
 
+        // `/tasks` agent list: Up/Down, Enter (open transcript), x, Esc.
+        if self.handle_agent_tasks_key(key) {
+            return false;
+        }
+
         // Tasks overlay intercepts navigation and Esc
         if self.tasks_overlay.visible {
             match key.code {

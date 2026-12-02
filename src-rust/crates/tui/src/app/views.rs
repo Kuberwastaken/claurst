@@ -19,6 +19,7 @@ impl App {
         self.session_browser.close();
         self.session_branching.close();
         self.tasks_overlay.close();
+        self.agent_tasks.close();
         self.export_dialog.dismiss();
         self.context_viz.close();
         self.connect_dialog.close();
@@ -37,6 +38,7 @@ impl App {
         self.permission_request.is_some()
             || self.rewind_flow.visible
             || self.tasks_overlay.visible
+            || self.agent_tasks.visible
             || self.help_overlay.visible
             || self.show_help
             || self.history_search_overlay.visible

@@ -196,6 +196,9 @@ pub struct App {
     /// Live view of one sub-agent (Enter on its panel row): replaces the
     /// conversation pane while open; the prompt then addresses that agent.
     pub agent_view: Option<crate::agent_view::AgentViewState>,
+    /// `/tasks`: the live list of the session's agents (running, finished,
+    /// and those that left the panel).
+    pub agent_tasks: crate::agent_tasks_view::AgentTasksView,
     /// When Ctrl+X Ctrl+K was first pressed (a second press within 3 s
     /// stops all background agents).
     pub stop_all_armed_at: Option<std::time::Instant>,
@@ -744,6 +747,7 @@ impl App {
             accent_color: ACCENT_BUILD,
             agents_panel: crate::agents_panel::AgentsPanelState::new(),
             agent_view: None,
+            agent_tasks: Default::default(),
             stop_all_armed_at: None,
             history_search: None,
             keybindings: KeybindingResolver::new(&user_keybindings),

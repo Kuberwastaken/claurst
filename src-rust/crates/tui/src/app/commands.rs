@@ -338,6 +338,11 @@ impl App {
                 self.open_agents_menu();
                 true
             }
+            // Claude Code's /tasks: the live agent list (not a model prompt).
+            "tasks" | "bashes" => {
+                self.open_agent_tasks();
+                true
+            }
             "diff" | "review" => {
                 let root = self.project_root();
                 self.diff_viewer.open(&root);

@@ -38,6 +38,17 @@ pub const MESSAGED_RETENTION: Duration = Duration::minutes(5);
 /// snapshot.
 const EVENT_CAPACITY: usize = 1024;
 
+/// Finished agents kept after they were pruned from the live registry, for
+/// the `/tasks` list ("they stay in /tasks"), newest first.
+pub const HISTORY_CAPACITY: usize = 100;
+
+/// Of the [`HISTORY_CAPACITY`] pruned agents, the newest this many keep
+/// their handles (transcript, session, messenger), so `/tasks` can still open
+/// their conversation and a message can resume them. Older history rows keep
+/// only their summary, which bounds the memory the history holds (each
+/// transcript is itself bounded).
+pub const HISTORY_WITH_HANDLES: usize = 16;
+
 /// Source of run generations (see [`AgentEntry::generation`]); unique for
 /// the process, so a re-registered entry never reuses an old generation.
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -337,6 +348,9 @@ pub enum AgentRegistryEvent {
 /// Thread-safe registry of live agents.
 pub struct AgentRegistry {
     entries: RwLock<HashMap<String, AgentEntry>>,
+    /// Finished agents pruned from `entries`, newest first (see
+    /// [`HISTORY_CAPACITY`]).
+    history: RwLock<std::collections::VecDeque<AgentEntry>>,
     events: broadcast::Sender<AgentRegistryEvent>,
     retention: Duration,
 }
@@ -347,6 +361,7 @@ impl AgentRegistry {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
             entries: RwLock::new(HashMap::new()),
+            history: RwLock::new(std::collections::VecDeque::new()),
             events,
             retention,
         }
@@ -398,6 +413,8 @@ impl AgentRegistry {
     ) -> (String, u64) {
         self.prune_expired(now);
         let id = spec.id.clone();
+        // Live again (e.g. a pruned agent resumed): no longer history.
+        self.history.write().retain(|e| e.id != id);
         // Ids are unique (UUIDs, `agent-<i>@<team>` with unique team
         // names); should one be reused, the old entry is announced as
         // removed so subscribers do not keep a stale row.
@@ -724,6 +741,17 @@ impl AgentRegistry {
                 .collect();
             expired.iter().filter_map(|id| entries.remove(id)).collect()
         };
+        if !removed.is_empty() {
+            let mut history = self.history.write();
+            for entry in &removed {
+                history.retain(|e| e.id != entry.id);
+                history.push_front(entry.clone());
+            }
+            history.truncate(HISTORY_CAPACITY);
+            for old in history.iter_mut().skip(HISTORY_WITH_HANDLES) {
+                old.handles = AgentHandles::default();
+            }
+        }
         for entry in &removed {
             self.emit(AgentRegistryEvent::Removed {
                 id: entry.id.clone(),
@@ -787,9 +815,22 @@ impl AgentRegistry {
         self.set_handle(id, |h| h.input_queue = Some(handle))
     }
 
+    /// The handles of a live entry, else of a history row (an agent that
+    /// left the panel can still be opened and messaged from `/tasks`).
+    fn handles_of(&self, id: &str) -> Option<AgentHandles> {
+        if let Some(entry) = self.entries.read().get(id) {
+            return Some(entry.handles.clone());
+        }
+        self.history
+            .read()
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.handles.clone())
+    }
+
     /// The agent's input-queue handle, downcast to its concrete type.
     pub fn input_queue<T: Any + Send + Sync>(&self, id: &str) -> Option<Arc<T>> {
-        let handle = self.entries.read().get(id)?.handles.input_queue.clone()?;
+        let handle = self.handles_of(id)?.input_queue?;
         handle.downcast::<T>().ok()
     }
 
@@ -800,7 +841,7 @@ impl AgentRegistry {
 
     /// The agent's transcript handle, downcast to its concrete type.
     pub fn transcript<T: Any + Send + Sync>(&self, id: &str) -> Option<Arc<T>> {
-        let handle = self.entries.read().get(id)?.handles.transcript.clone()?;
+        let handle = self.handles_of(id)?.transcript?;
         handle.downcast::<T>().ok()
     }
 
@@ -811,7 +852,7 @@ impl AgentRegistry {
 
     /// The agent's conversation driver, downcast to its concrete type.
     pub fn session<T: Any + Send + Sync>(&self, id: &str) -> Option<Arc<T>> {
-        let handle = self.entries.read().get(id)?.handles.session.clone()?;
+        let handle = self.handles_of(id)?.session?;
         handle.downcast::<T>().ok()
     }
 
@@ -822,7 +863,44 @@ impl AgentRegistry {
 
     /// The agent's message delivery, if attached.
     pub fn messenger(&self, id: &str) -> Option<Arc<dyn AgentMessenger>> {
-        self.entries.read().get(id)?.handles.messenger.clone()
+        self.handles_of(id)?.messenger
+    }
+
+    /// Finished agents that left the live registry (pruned after their
+    /// retention), newest first. Bounded by [`HISTORY_CAPACITY`].
+    pub fn history(&self) -> Vec<AgentEntry> {
+        self.history.read().iter().cloned().collect()
+    }
+
+    /// Every agent the session knows: the live registry (running, and
+    /// finished ones not pruned yet) and the history, without duplicates.
+    /// For `/tasks` and for resolving agent names.
+    pub fn known(&self) -> Vec<AgentEntry> {
+        let mut all = self.snapshot();
+        let live: std::collections::HashSet<String> = all.iter().map(|e| e.id.clone()).collect();
+        all.extend(self.history().into_iter().filter(|e| !live.contains(&e.id)));
+        all
+    }
+
+    /// Look up a live entry, else a history row.
+    pub fn get_known(&self, id: &str) -> Option<AgentEntry> {
+        self.get(id)
+            .or_else(|| self.history.read().iter().find(|e| e.id == id).cloned())
+    }
+
+    /// Remove a history row (the user dismissed it in `/tasks`). Returns
+    /// `false` when no history row has that id.
+    pub fn forget(&self, id: &str) -> bool {
+        let removed = {
+            let mut history = self.history.write();
+            let before = history.len();
+            history.retain(|e| e.id != id);
+            history.len() != before
+        };
+        if removed {
+            self.emit(AgentRegistryEvent::Dismissed { id: id.to_string() });
+        }
+        removed
     }
 
     /// Handles stay settable after the agent ended (a finished agent's
@@ -1316,6 +1394,60 @@ mod tests {
         assert!(r.reopen("a"));
         assert!(r.generation("a").unwrap() > third);
         assert!(!r.adopt_with_cancel_token("missing", CancellationToken::new()));
+    }
+
+    /// "Finished rows leave the panel; they stay in /tasks": pruned entries
+    /// move to a bounded history (newest first), whose newest rows keep
+    /// their handles; a re-registered id leaves the history; dismissed rows
+    /// are forgotten.
+    #[test]
+    fn pruned_agents_stay_in_a_bounded_history() {
+        let r = reg();
+        r.register_at(AgentSpec::new("old", "old one", AgentKind::Background), CostTracker::new(), t0());
+        r.set_session("old", Arc::new(String::from("driver")));
+        r.finish_at("old", AgentStatus::Done, Some("result".into()), t0());
+        r.register_at(AgentSpec::new("live", "live one", AgentKind::Background), CostTracker::new(), t0());
+        let later = t0() + DEFAULT_RETENTION + Duration::seconds(1);
+        let removed = r.prune_expired(later);
+        assert_eq!(removed.len(), 1);
+        assert!(r.get("old").is_none(), "left the live registry (and the panel)");
+        let history = r.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!((history[0].id.as_str(), history[0].status.clone()), ("old", AgentStatus::Done));
+        assert_eq!(r.get_known("old").unwrap().result_preview.as_deref(), Some("result"));
+        assert_eq!(
+            r.session::<String>("old").as_deref().map(String::as_str),
+            Some("driver"),
+            "a recent history row keeps its handles"
+        );
+        let known: Vec<String> = r.known().into_iter().map(|e| e.id).collect();
+        assert_eq!(known, ["live", "old"]);
+
+        // Re-registered (resumed after it was pruned): live, not history.
+        r.register_at(AgentSpec::new("old", "old one", AgentKind::Background), CostTracker::new(), later);
+        assert!(r.history().is_empty());
+        r.finish_at("old", AgentStatus::Done, None, later);
+        r.prune_expired(later + DEFAULT_RETENTION + Duration::seconds(1));
+        assert_eq!(r.history().len(), 1, "no duplicates");
+        assert!(r.forget("old"));
+        assert!(!r.forget("old"));
+        assert!(r.get_known("old").is_none());
+
+        // Bounded: at most HISTORY_CAPACITY rows, handles only on the newest.
+        for i in 0..(HISTORY_CAPACITY + 5) {
+            let id = format!("h{i}");
+            let at = t0() + Duration::seconds(i as i64);
+            r.register_at(AgentSpec::new(id.clone(), "x", AgentKind::Background), CostTracker::new(), at);
+            r.set_session(&id, Arc::new(i));
+            r.finish_at(&id, AgentStatus::Done, None, at);
+            r.prune_expired(at + DEFAULT_RETENTION + Duration::seconds(1));
+        }
+        let history = r.history();
+        assert_eq!(history.len(), HISTORY_CAPACITY);
+        assert_eq!(history[0].id, format!("h{}", HISTORY_CAPACITY + 4), "newest first");
+        let with_handles = history.iter().filter(|e| e.handles.session.is_some()).count();
+        assert_eq!(with_handles, HISTORY_WITH_HANDLES);
+        assert!(history[..HISTORY_WITH_HANDLES].iter().all(|e| e.handles.session.is_some()));
     }
 
     #[test]
