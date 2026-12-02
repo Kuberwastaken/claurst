@@ -54,9 +54,10 @@ pub const STOP_AGENT_MSG: &str = "Stop agent: available in phase 2";
 /// How long those status messages stay up.
 const STATUS_SECS: u64 = 4;
 
-/// Longest name / activity text before it is cut with an ellipsis.
+/// Longest name / activity / team text before it is cut with an ellipsis.
 const NAME_MAX_CHARS: usize = 40;
 const ACTIVITY_MAX_CHARS: usize = 32;
+const TEAM_MAX_CHARS: usize = 24;
 
 /// Rows the panel needs for `total` agents: 0 when empty, one per agent up
 /// to [`MAX_VISIBLE_ROWS`], plus one `+N more` line beyond that.
@@ -474,7 +475,10 @@ pub fn row_line(row: &AgentTreeRow, now: DateTime<Utc>, selected: bool) -> Line<
     match e.kind {
         AgentKind::Background => spans.push(Span::styled("  [bg]", dim)),
         AgentKind::Team => spans.push(Span::styled(
-            format!("  [team {}]", e.team_id.as_deref().unwrap_or("?")),
+            format!(
+                "  [team {}]",
+                truncate(&one_line(e.team_id.as_deref().unwrap_or("?")), TEAM_MAX_CHARS)
+            ),
             dim,
         )),
         AgentKind::Sync => {}
@@ -877,6 +881,24 @@ mod tests {
         assert!(lines[panel.y as usize].contains("build the parser"), "{lines:#?}");
         assert!(lines[panel.y as usize + 1].contains("write the tests"));
         assert!(lines[panel.y as usize].contains("[bg]"));
+    }
+
+    /// R3: the team tag is cleaned and cut like every other row text.
+    #[test]
+    fn long_team_tags_are_truncated() {
+        let r = registry();
+        let team = format!("{}\u{202e}tail", "t".repeat(100));
+        r.register_at(
+            AgentSpec::new("m", "member", AgentKind::Team).team(team),
+            CostTracker::new(),
+            t0(),
+        );
+        let state = AgentsPanelState::with_registry(r);
+        let lines = render_rows(&state, t0(), 200);
+        let tag = lines[0].split("[team ").nth(1).expect("team tag").trim_end_matches(']');
+        assert_eq!(tag, format!("{}…", "t".repeat(23)), "{:?}", lines[0]);
+        assert!(!lines[0].contains('\u{202e}'));
+        assert_eq!(lines[0], format!(" ● member  starting  0s  0 tokens  [team {}…]", "t".repeat(23)));
     }
 
     #[test]
