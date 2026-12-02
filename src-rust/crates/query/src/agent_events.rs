@@ -276,6 +276,12 @@ async fn forward_events(
 ) -> bool {
     let mut state = ProgressState::default();
     let handle = |event: QueryEvent, state: &mut ProgressState| {
+        // A resume took the entry over (newer run generation): this run's
+        // leftover events belong to no one any more; they must not change
+        // the resumed run's entry, transcript or bus stream.
+        if registry.generation(&agent_id).is_some_and(|g| g != generation) {
+            return;
+        }
         apply_query_event(&registry, &agent_id, &event, state);
         if let Some(transcript) = &transcript {
             transcript.apply(&event);
@@ -927,6 +933,40 @@ mod tests {
             }
         }
         assert_eq!(ends, [AgentStatus::Running, AgentStatus::Done], "only the resumed run's end is published");
+    }
+
+    /// Fix round 1 (review finding 9): once a resume took the entry over, the
+    /// replaced run's leftover events change nothing (entry, transcript).
+    #[tokio::test]
+    async fn events_of_a_replaced_run_are_dropped() {
+        use tokio_util::sync::CancellationToken;
+        let r = registry();
+        let transcript = AgentTranscript::new();
+        let tracker = CostTracker::new();
+        let spec = AgentSpec::new("n1-events", "x", AgentKind::Background);
+        let old = AgentRun::start_with_transcript(r.clone(), spec.clone(), tracker.clone(), Some(transcript.clone()));
+        let old_tx = old.event_sender().unwrap();
+        assert!(r.adopt_with_cancel_token("n1-events", CancellationToken::new()));
+        let (resumed, _) = AgentRun::resume(r.clone(), spec, tracker, Some(transcript.clone()));
+        old_tx.send(tool_start("late", "Bash")).unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(r.get("n1-events").unwrap().tool_calls, 0, "the old run's event was not applied");
+        assert!(transcript.lock().tool_calls.is_empty(), "nor added to the transcript");
+        // The resumed run's own events still apply.
+        resumed.event_sender().unwrap().send(tool_start("mine", "Grep")).unwrap();
+        for _ in 0..50 {
+            if r.get("n1-events").unwrap().tool_calls == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(r.get("n1-events").unwrap().tool_calls, 1);
+        drop(old_tx);
+        drop(old);
+        assert!(resumed.finish(AgentStatus::Done, "ok").await);
     }
 
     #[tokio::test]
