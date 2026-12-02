@@ -632,7 +632,9 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         .map_or(0, |text| u16::try_from(text.lines().count().max(1)).unwrap_or(u16::MAX));
     let dock_lines = queued_dock_lines(app);
     let dock_height = u16::try_from(dock_lines.len()).unwrap_or(u16::MAX);
-    // Live agent panel: directly below the prompt, zero rows without agents.
+    // Live agent panel: below the prompt, zero rows without agents. The
+    // slash-command suggestion popup sits directly under the prompt (as in
+    // Claude Code) and the panel goes below the popup while it is open.
     let now = chrono::Utc::now();
     let agent_rows = app.agents_panel.rows(now);
     let agents_panel_height =
@@ -645,8 +647,8 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             Constraint::Length(status_height),
             Constraint::Length(dock_height),
             Constraint::Length(prompt_height),
-            Constraint::Length(agents_panel_height),
             Constraint::Length(suggestions_height),
+            Constraint::Length(agents_panel_height),
             Constraint::Length(status_line_height),
             Constraint::Length(1),
         ])
@@ -654,8 +656,9 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     // Take the dock and agent panel slots out so the indices below keep
     // naming the same rows.
     let dock_area = chunks[3];
-    let agents_panel_area = chunks[5];
-    let chunks = [chunks[0], chunks[1], chunks[2], chunks[4], chunks[6], chunks[7], chunks[8]];
+    let agents_panel_area = chunks[6];
+    app.last_suggestions_area.set(chunks[5]);
+    let chunks = [chunks[0], chunks[1], chunks[2], chunks[4], chunks[5], chunks[7], chunks[8]];
 
     render_messages(frame, app, chunks[0]);
     // chunks[1] is the blank separator — intentionally left empty

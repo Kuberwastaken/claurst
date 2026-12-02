@@ -578,6 +578,9 @@ pub struct App {
     pub last_selectable_area: Cell<ratatui::layout::Rect>,
     /// The prompt input area from the last render frame (used for focus routing).
     pub last_input_area: Cell<ratatui::layout::Rect>,
+    /// Where the slash-command suggestion popup was drawn last frame (zero
+    /// height when closed).
+    pub last_suggestions_area: Cell<ratatui::layout::Rect>,
     /// The footer's right column area (where tips are shown) from the last render.
     pub footer_right_column_area: Cell<ratatui::layout::Rect>,
     /// Which area of the TUI currently has keyboard focus.
@@ -931,6 +934,7 @@ impl App {
             last_msg_area: Cell::new(ratatui::layout::Rect::default()),
             last_selectable_area: Cell::new(ratatui::layout::Rect::default()),
             last_input_area: Cell::new(ratatui::layout::Rect::default()),
+            last_suggestions_area: Cell::new(ratatui::layout::Rect::default()),
             footer_right_column_area: Cell::new(ratatui::layout::Rect::default()),
             focus: FocusTarget::Input,
             thinking_row_map: RefCell::new(std::collections::HashMap::new()),

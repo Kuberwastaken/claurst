@@ -901,6 +901,43 @@ mod tests {
         assert_eq!(lines[0], format!(" ● member  starting  0s  0 tokens  [team {}…]", "t".repeat(23)));
     }
 
+    /// Ruling C2: the slash-command suggestion popup sits directly under the
+    /// prompt input; the agent panel goes below the popup while it is open,
+    /// and back directly under the prompt once it closes.
+    #[test]
+    fn suggestion_popup_sits_directly_under_the_prompt_above_the_panel() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let now = Utc::now();
+        add(&r, "a1", AgentKind::Background, None, now);
+        add(&r, "a2", AgentKind::Background, None, now + Duration::milliseconds(1));
+        app.set_prompt_text("/co".to_string());
+        assert!(!app.prompt_input.suggestions.is_empty(), "typing /co opens suggestions");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let input = app.last_input_area.get();
+        let popup = app.last_suggestions_area.get();
+        let panel = app.agents_panel.last_area.get();
+        assert!(popup.height > 0);
+        assert_eq!(popup.y, input.y + input.height, "popup directly under the prompt");
+        assert_eq!(panel.y, popup.y + popup.height, "panel below the popup");
+        assert_eq!(panel.height, 2);
+        assert_eq!(panel.y + panel.height, 29, "footer directly under the panel");
+        let lines = buffer_lines(terminal.backend().buffer());
+        assert!(
+            lines[popup.y as usize].contains("/co"),
+            "the first suggestion is on the row under the prompt: {lines:#?}"
+        );
+        assert!(lines[panel.y as usize].contains("agent a1"));
+
+        // Popup closed: the panel is directly under the prompt again.
+        app.set_prompt_text(String::new());
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let input = app.last_input_area.get();
+        assert_eq!(app.last_suggestions_area.get().height, 0);
+        assert_eq!(app.agents_panel.last_area.get().y, input.y + input.height);
+    }
+
     #[test]
     fn keys_focus_move_and_leave_the_panel() {
         let r = registry();
