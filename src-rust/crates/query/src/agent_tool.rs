@@ -35,7 +35,7 @@ use tracing::{debug, info, warn};
 use crate::agent_events::{agent_cost_tracker, status_for_outcome, AgentRun};
 use crate::{run_query_loop, QueryConfig, QueryOutcome};
 use claurst_core::agent_registry::{
-    current_agent_id, global_agent_registry, scope_agent, AgentKind, AgentSpec,
+    current_agent_id, global_agent_registry, scope_agent, AgentKind, AgentSpec, AgentStatus,
 };
 
 // ---------------------------------------------------------------------------
@@ -233,6 +233,31 @@ impl Tool for AgentTool {
 
         info!(description = %params.description, "Spawning sub-agent");
 
+        // Register the agent before any setup so a setup failure still shows
+        // as a failed row in the agent panel. The parent is the agent (if
+        // any) whose loop is making this call.
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        // Resolve model: explicit override > managed config executor model > provider default.
+        let model = resolve_subagent_model(&params, ctx);
+        let model_registry = Arc::new(build_model_registry());
+        let kind = if params.run_in_background {
+            AgentKind::Background
+        } else {
+            AgentKind::Sync
+        };
+        let run = AgentRun::start(
+            global_agent_registry(),
+            AgentSpec::new(agent_id.clone(), params.description.clone(), kind)
+                .parent(current_agent_id())
+                .model(model.clone()),
+            agent_cost_tracker(&ctx.cost_tracker, &model, Some(model_registry.as_ref())),
+        );
+        // Tools inside the agent (nested agents, model-billed tools) bill to
+        // this agent, which forwards to the session total; a parent row's
+        // tokens therefore include its nested agents.
+        let mut agent_ctx = ctx.clone();
+        agent_ctx.cost_tracker = run.cost_tracker();
+
         let anthropic_key = ctx.config.resolve_anthropic_api_key().unwrap_or_default();
         let anthropic_base = ctx.config.resolve_anthropic_api_base();
         let client = match AnthropicClient::new(ClientConfig {
@@ -241,7 +266,11 @@ impl Tool for AgentTool {
             ..Default::default()
         }) {
             Ok(c) => Arc::new(c),
-            Err(e) => return ToolResult::error(format!("Failed to create client: {}", e)),
+            Err(e) => {
+                let msg = format!("Failed to create client: {}", e);
+                run.finish(AgentStatus::Failed(msg.clone()), &msg).await;
+                return ToolResult::error(msg);
+            }
         };
 
         let provider_registry = ProviderRegistry::from_config(
@@ -252,7 +281,6 @@ impl Tool for AgentTool {
                 ..Default::default()
             },
         );
-        let model_registry = Arc::new(build_model_registry());
 
         // Build the tool list for the sub-agent.
         // Always exclude AgentTool itself to prevent unbounded recursion.
@@ -266,9 +294,6 @@ impl Tool for AgentTool {
                 .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
                 .collect()
         };
-
-        // Resolve model: explicit override > managed config executor model > provider default.
-        let model = resolve_subagent_model(&params, ctx);
 
         let system_prompt = params.system_prompt.unwrap_or_else(|| {
             let mut prompt = "You are a specialized AI agent helping with a specific sub-task. \
@@ -328,7 +353,6 @@ impl Tool for AgentTool {
         // Determine working directory - optionally isolate in a git worktree.
         // -----------------------------------------------------------------------
         let use_isolation = resolved_isolation.as_deref() == Some("worktree");
-        let agent_id = uuid::Uuid::new_v4().to_string();
 
         let (working_dir_str, worktree_path, git_root): (String, Option<PathBuf>, Option<PathBuf>) =
             if use_isolation {
@@ -422,21 +446,8 @@ impl Tool for AgentTool {
             let cancel = ctx.cancel_token.child_token();
             task.cancel_token = Some(cancel.clone());
             let _ = claurst_core::tasks::global_registry().register(task);
-
-            // Live registry entry (agent panel): registered before the spawn
-            // so the row shows at once and the parent is the agent (if any)
-            // whose loop is making this call.
-            let run = AgentRun::start(
-                global_agent_registry(),
-                AgentSpec::new(agent_id.clone(), params.description.clone(), AgentKind::Background)
-                    .parent(current_agent_id())
-                    .model(query_config.model.clone()),
-                agent_cost_tracker(
-                    &ctx.cost_tracker,
-                    &query_config.model,
-                    query_config.model_registry.as_deref(),
-                ),
-            );
+            // The live registry entry (registered at the top) stops with the
+            // same token.
             run.set_cancel_token(cancel.clone());
 
             // Re-create the tool list inside the closure so it is owned and Send.
@@ -446,7 +457,7 @@ impl Tool for AgentTool {
                 .collect();
 
             let client_bg = client.clone();
-            let ctx_bg = ctx.clone();
+            let ctx_bg = agent_ctx.clone();
             let config_bg = query_config.clone();
             let description_bg = params.description.clone();
             let prompt_bg = params.prompt.clone();
@@ -556,17 +567,6 @@ impl Tool for AgentTool {
         // Derive the sub-agent's token as a CHILD of the parent's so a parent
         // cancel propagates into this sub-agent's own run_query_loop (issue #218).
         let cancel = ctx.cancel_token.child_token();
-        let run = AgentRun::start(
-            global_agent_registry(),
-            AgentSpec::new(agent_id.clone(), params.description.clone(), AgentKind::Sync)
-                .parent(current_agent_id())
-                .model(query_config.model.clone()),
-            agent_cost_tracker(
-                &ctx.cost_tracker,
-                &query_config.model,
-                query_config.model_registry.as_deref(),
-            ),
-        );
         run.set_cancel_token(cancel.clone());
 
         let outcome = scope_agent(
@@ -575,7 +575,7 @@ impl Tool for AgentTool {
                 client.as_ref(),
                 &mut messages,
                 &agent_tools,
-                ctx,
+                &agent_ctx,
                 &query_config,
                 run.cost_tracker(),
                 run.event_sender(),
@@ -674,128 +674,145 @@ pub fn init_team_swarm_runner() {
          ctx: Arc<claurst_tools::ToolContext>,
          identity: claurst_tools::TeamAgentIdentity| {
             // We must return a Pin<Box<dyn Future<...> + Send>>.
-            Box::pin(async move {
-                let anthropic_key = ctx.config.resolve_anthropic_api_key().unwrap_or_default();
-                let anthropic_base = ctx.config.resolve_anthropic_api_base();
-                let client = match claurst_api::AnthropicClient::new(claurst_api::client::ClientConfig {
-                    api_key: anthropic_key.clone(),
-                    api_base: anthropic_base,
-                    ..Default::default()
-                }) {
-                    Ok(c) => Arc::new(c),
-                    Err(e) => {
-                        return format!(
-                            "[Agent '{}' failed to create client: {}]",
-                            description, e
-                        )
-                    }
-                };
-
-                let provider_registry = ProviderRegistry::from_config(
-                    &ctx.config,
-                    claurst_api::client::ClientConfig {
-                        api_key: anthropic_key,
-                        api_base: ctx.config.resolve_anthropic_api_base(),
-                        ..Default::default()
-                    },
-                );
-                let model_registry = Arc::new(build_model_registry());
-
-                // Build the tool list, filtering to the allowlist if provided.
-                let all = claurst_tools::all_tools();
-                let agent_tools: Vec<Box<dyn claurst_tools::Tool>> =
-                    if let Some(ref allowed) = tools {
-                        all.into_iter()
-                            .filter(|t| allowed.contains(&t.name().to_string()))
-                            .collect()
-                    } else {
-                        all.into_iter()
-                            .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
-                            .collect()
-                    };
-
-                let model = resolve_subagent_model(
-                    &AgentInput {
-                        description: description.clone(),
-                        prompt: prompt.clone(),
-                        tools: tools.clone(),
-                        system_prompt: system.clone(),
-                        max_turns,
-                        model: None,
-                        isolation: None,
-                        run_in_background: false,
-                    },
-                    &ctx,
-                );
-
-                let system_prompt = system.unwrap_or_else(|| {
-                    "You are a specialized AI agent helping with a specific sub-task. \
-                     Complete the task thoroughly and return your findings."
-                        .to_string()
-                });
-
-                let query_config = crate::QueryConfig {
-                    model,
-                    max_tokens: claurst_core::constants::DEFAULT_MAX_TOKENS,
-                    max_turns: max_turns.unwrap_or(10),
-                    system_prompt: Some(system_prompt),
-                    working_directory: Some(ctx.working_dir.display().to_string()),
-                    output_style: ctx.config.effective_output_style(),
-                    output_style_prompt: ctx.config.resolve_output_style_prompt(),
-                    provider_registry: Some(Arc::new(provider_registry)),
-                    model_registry: Some(model_registry),
-                    // Progressive tool disclosure (issue #233): only emit
-                    // per-tool guidance for tools this team sub-agent has.
-                    enabled_tools: Some(
-                        agent_tools.iter().map(|t| t.name().to_string()).collect(),
-                    ),
-                    degradation_enabled: ctx.config.degradation_summary_enabled_or_default(),
-                    retry: claurst_api::RetryConfig::with_max_retries(ctx.config.max_retries),
-                    is_subagent: true,
-                    ..Default::default()
-                };
-
-                // Child of the parent's token so a parent cancel propagates into
-                // this team sub-agent as well (issue #218).
-                let cancel = ctx.cancel_token.child_token();
-                // Live registry entry for this team member. If TeamDelete drops
-                // this future mid-run, dropping `run` marks the member stopped.
-                let run = AgentRun::start(
-                    global_agent_registry(),
-                    AgentSpec::new(identity.agent_id.clone(), identity.name.clone(), AgentKind::Team)
-                        .team(identity.team_id.clone())
-                        .parent(current_agent_id())
-                        .model(query_config.model.clone()),
-                    agent_cost_tracker(
-                        &ctx.cost_tracker,
-                        &query_config.model,
-                        query_config.model_registry.as_deref(),
-                    ),
-                );
-                run.set_cancel_token(cancel.clone());
-                let mut messages = vec![claurst_core::types::Message::user(prompt)];
-                let outcome = scope_agent(
-                    identity.agent_id.clone(),
-                    crate::run_query_loop(
-                        client.as_ref(),
-                        &mut messages,
-                        &agent_tools,
-                        &ctx,
-                        &query_config,
-                        run.cost_tracker(),
-                        run.event_sender(),
-                        cancel,
-                        None,
-                    ),
-                )
-                .await;
-
-                let text = format_outcome(&outcome);
-                run.finish(status_for_outcome(&outcome), &text).await;
-                text
-            }) as Pin<Box<dyn std::future::Future<Output = String> + Send>>
+            Box::pin(run_team_member(
+                description,
+                prompt,
+                tools,
+                system,
+                max_turns,
+                ctx,
+                identity,
+            )) as Pin<Box<dyn std::future::Future<Output = String> + Send>>
         },
     );
 
     claurst_tools::register_agent_runner(runner);
+}
+
+/// Run one TeamCreate member to completion and return its final text (the
+/// body of the runner registered by [`init_team_swarm_runner`]). The member
+/// is registered in the live agent registry before any setup, so a setup
+/// failure shows as a failed row; if TeamDelete drops this future mid-run,
+/// dropping the run marks the member stopped.
+pub(crate) async fn run_team_member(
+    description: String,
+    prompt: String,
+    tools: Option<Vec<String>>,
+    system: Option<String>,
+    max_turns: Option<u32>,
+    ctx: Arc<claurst_tools::ToolContext>,
+    identity: claurst_tools::TeamAgentIdentity,
+) -> String {
+    let model = resolve_subagent_model(
+        &AgentInput {
+            description: description.clone(),
+            prompt: prompt.clone(),
+            tools: tools.clone(),
+            system_prompt: system.clone(),
+            max_turns,
+            model: None,
+            isolation: None,
+            run_in_background: false,
+        },
+        &ctx,
+    );
+    let model_registry = Arc::new(build_model_registry());
+    let run = AgentRun::start(
+        global_agent_registry(),
+        AgentSpec::new(identity.agent_id.clone(), identity.name.clone(), AgentKind::Team)
+            .team(identity.team_id.clone())
+            .parent(current_agent_id())
+            .model(model.clone()),
+        agent_cost_tracker(&ctx.cost_tracker, &model, Some(model_registry.as_ref())),
+    );
+    // Child of the parent's token so a parent cancel propagates into this
+    // team sub-agent as well (issue #218).
+    let cancel = ctx.cancel_token.child_token();
+    run.set_cancel_token(cancel.clone());
+    // Tools inside this member (nested agents, model-billed tools) bill to
+    // the member, which forwards to the session total.
+    let mut member_ctx = (*ctx).clone();
+    member_ctx.cost_tracker = run.cost_tracker();
+
+    let anthropic_key = ctx.config.resolve_anthropic_api_key().unwrap_or_default();
+    let anthropic_base = ctx.config.resolve_anthropic_api_base();
+    let client = match claurst_api::AnthropicClient::new(claurst_api::client::ClientConfig {
+        api_key: anthropic_key.clone(),
+        api_base: anthropic_base,
+        ..Default::default()
+    }) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            let text = format!("[Agent '{}' failed to create client: {}]", description, e);
+            run.finish(AgentStatus::Failed(text.clone()), &text).await;
+            return text;
+        }
+    };
+
+    let provider_registry = ProviderRegistry::from_config(
+        &ctx.config,
+        claurst_api::client::ClientConfig {
+            api_key: anthropic_key,
+            api_base: ctx.config.resolve_anthropic_api_base(),
+            ..Default::default()
+        },
+    );
+
+    // Build the tool list, filtering to the allowlist if provided.
+    let all = claurst_tools::all_tools();
+    let agent_tools: Vec<Box<dyn claurst_tools::Tool>> = if let Some(ref allowed) = tools {
+        all.into_iter()
+            .filter(|t| allowed.contains(&t.name().to_string()))
+            .collect()
+    } else {
+        all.into_iter()
+            .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
+            .collect()
+    };
+
+    let system_prompt = system.unwrap_or_else(|| {
+        "You are a specialized AI agent helping with a specific sub-task. \
+         Complete the task thoroughly and return your findings."
+            .to_string()
+    });
+
+    let query_config = crate::QueryConfig {
+        model,
+        max_tokens: claurst_core::constants::DEFAULT_MAX_TOKENS,
+        max_turns: max_turns.unwrap_or(10),
+        system_prompt: Some(system_prompt),
+        working_directory: Some(ctx.working_dir.display().to_string()),
+        output_style: ctx.config.effective_output_style(),
+        output_style_prompt: ctx.config.resolve_output_style_prompt(),
+        provider_registry: Some(Arc::new(provider_registry)),
+        model_registry: Some(model_registry),
+        // Progressive tool disclosure (issue #233): only emit
+        // per-tool guidance for tools this team sub-agent has.
+        enabled_tools: Some(agent_tools.iter().map(|t| t.name().to_string()).collect()),
+        degradation_enabled: ctx.config.degradation_summary_enabled_or_default(),
+        retry: claurst_api::RetryConfig::with_max_retries(ctx.config.max_retries),
+        is_subagent: true,
+        ..Default::default()
+    };
+
+    let mut messages = vec![claurst_core::types::Message::user(prompt)];
+    let outcome = scope_agent(
+        identity.agent_id.clone(),
+        crate::run_query_loop(
+            client.as_ref(),
+            &mut messages,
+            &agent_tools,
+            &member_ctx,
+            &query_config,
+            run.cost_tracker(),
+            run.event_sender(),
+            cancel,
+            None,
+        ),
+    )
+    .await;
+
+    let text = format_outcome(&outcome);
+    run.finish(status_for_outcome(&outcome), &text).await;
+    text
 }
