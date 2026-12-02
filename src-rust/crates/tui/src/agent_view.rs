@@ -275,6 +275,10 @@ impl App {
                 format!("Sent to {name} now (its turn was interrupted)."),
             ),
             Delivery::Resumed => (NotificationKind::Info, format!("Resuming {name}.")),
+            Delivery::AfterStop => (
+                NotificationKind::Info,
+                format!("{name} is stopping; it will resume with your message once it has stopped."),
+            ),
             Delivery::Refused(reason) => {
                 // Nothing was sent: give the text back.
                 self.set_prompt_text(text);
@@ -828,6 +832,7 @@ mod tests {
             ctx,
             config: query_config,
             worktree: None,
+            parent_token: None,
         }
     }
 

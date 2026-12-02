@@ -60,6 +60,21 @@ pub struct ResumeContext {
     /// The worktree is removed when a run ends and created again (fresh, at
     /// `HEAD`) when the agent is resumed.
     pub worktree: Option<(PathBuf, PathBuf)>,
+    /// A resumed run's stop token is a child of this one when set: a team
+    /// member's TeamDelete token, so deleting the team still stops a member
+    /// the user resumed. `None`: a fresh root token (the turn that started
+    /// the agent may be long over).
+    pub parent_token: Option<CancellationToken>,
+}
+
+impl ResumeContext {
+    /// The stop token for a new run.
+    fn run_token(&self) -> CancellationToken {
+        self.parent_token
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default()
+    }
 }
 
 /// How a message to an agent was handled.
@@ -72,6 +87,10 @@ pub enum Delivery {
     /// The agent had finished: it runs again with its history and the
     /// message.
     Resumed,
+    /// The agent is being stopped: once its run has ended it is resumed
+    /// with this message (it is not dropped with the input queued before
+    /// the stop).
+    AfterStop,
     /// Nothing was sent (e.g. no runtime to resume on); the reason.
     Refused(String),
 }
@@ -92,6 +111,11 @@ struct SessionState {
     running: bool,
     /// Cancels the current turn only (child of the agent's token).
     turn_token: Option<CancellationToken>,
+    /// The current run's stop token (cancelled: the run is being stopped).
+    agent_token: Option<CancellationToken>,
+    /// Messages sent while the run was being stopped; they start a resume
+    /// once the run has ended.
+    after_stop: Vec<String>,
 }
 
 /// One agent's conversation and controls (see the module docs).
@@ -220,17 +244,25 @@ impl AgentSession {
     pub fn deliver(self: &Arc<Self>, text: &str, mode: DeliveryMode) -> Delivery {
         let mut state = self.state.lock();
         if state.running {
+            self.registry.extend_retention(self.id(), MESSAGED_RETENTION);
+            if state.agent_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                // Being stopped: the queue is dropped when the run ends, so
+                // keep this message for the resume that follows.
+                state.after_stop.push(text.to_string());
+                return Delivery::AfterStop;
+            }
             self.queue.push(
                 QueuedCommand::InjectUserMessage(text.to_string()),
                 CommandPriority::Normal,
             );
-            self.registry.extend_retention(self.id(), MESSAGED_RETENTION);
             if mode == DeliveryMode::Now {
                 if let Some(token) = state.turn_token.as_ref() {
                     token.cancel();
                     return Delivery::SentNow;
                 }
             }
+            // Input queued: "waiting" until the loop delivers it.
+            self.set_status(AgentStatus::Waiting);
             return Delivery::Queued;
         }
         let Some(context) = self.resume.lock().clone() else {
@@ -239,6 +271,12 @@ impl AgentSession {
                 self.name()
             ));
         };
+        if context.parent_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Delivery::Refused(format!(
+                "{} cannot be resumed: its team was deleted",
+                self.name()
+            ));
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return Delivery::Refused("no async runtime to resume the agent on".to_string());
         };
@@ -247,10 +285,35 @@ impl AgentSession {
             CommandPriority::Normal,
         );
         self.registry.extend_retention(self.id(), MESSAGED_RETENTION);
+        let token = self.reopen_for_resume(&context);
         state.running = true;
+        state.agent_token = Some(token.clone());
         drop(state);
-        runtime.spawn(self.clone().resume_run(context));
+        runtime.spawn(self.clone().resume_run(context, token));
         Delivery::Resumed
+    }
+
+    /// Make the registry entry running again with a new stop token, in one
+    /// step (re-registering it if it was pruned), before the resumed run
+    /// starts: from here on `x`, stop-all and dismiss act on the new run,
+    /// even while a worktree is being recreated. Returns the token.
+    fn reopen_for_resume(self: &Arc<Self>, context: &ResumeContext) -> CancellationToken {
+        let token = context.run_token();
+        if !self.registry.reopen_with_cancel_token(self.id(), token.clone()) {
+            if self.registry.get(self.id()).is_none() {
+                self.registry.register(self.spec.clone(), self.cost_tracker.clone());
+            }
+            self.registry.set_cancel_token(self.id(), token.clone());
+            self.attach();
+        }
+        if self.registry.get(self.id()).is_some_and(|e| e.kind == AgentKind::Sync) {
+            self.registry.update(self.id(), |e| e.kind = AgentKind::Background);
+        }
+        self.registry.extend_retention(self.id(), MESSAGED_RETENTION);
+        // The monitor store follows the resumed run: running again, and
+        // `monitor cancel` stops it through the new token.
+        claurst_core::tasks::global_registry().restart(self.id(), token.clone());
+        token
     }
 
     /// Run the agent's loop for `run` until its turn ends with nothing
@@ -264,7 +327,11 @@ impl AgentSession {
         run: AgentRun,
         agent_token: CancellationToken,
     ) -> QueryOutcome {
-        self.state.lock().running = true;
+        {
+            let mut state = self.state.lock();
+            state.running = true;
+            state.agent_token = Some(agent_token.clone());
+        }
         // If this future is dropped (parent cancel, TeamDelete), the session
         // must not stay "running", or no message could resume it.
         let mut guard = RunningGuard {
@@ -278,7 +345,7 @@ impl AgentSession {
             crate::agent_tool::remove_worktree(root, worktree).await;
         }
         guard.armed = false;
-        self.end_run(&agent_token);
+        self.end_run(agent_token.is_cancelled());
         outcome
     }
 
@@ -331,10 +398,9 @@ impl AgentSession {
             if !again {
                 return outcome;
             }
-            // Between turns with input queued: briefly "waiting", then the
-            // loop runs again and delivers it at its first step.
-            self.set_status(AgentStatus::Waiting);
-            self.set_status(AgentStatus::Running);
+            // Input arrived during the final reply (status "waiting" since it
+            // was queued): the loop runs again and delivers it at its first
+            // step, which turns the status back to running.
         }
     }
 
@@ -347,13 +413,16 @@ impl AgentSession {
         }
     }
 
-    /// The run recorded its end. Under the lock: if the agent was stopped,
-    /// drop what is still queued; if a message is waiting, start the resume
-    /// now (still "running", so no second resume can start); else idle.
-    fn end_run(self: &Arc<Self>, agent_token: &CancellationToken) {
+    /// The run recorded its end (or its future was dropped: `stopped`).
+    /// Under the lock: if the agent was stopped, drop what was queued before
+    /// the stop; messages sent while it was being stopped are queued for a
+    /// resume; if anything is waiting, start the resume now (still
+    /// "running", so no second resume can start); else idle.
+    fn end_run(self: &Arc<Self>, stopped: bool) {
         let mut state = self.state.lock();
         state.turn_token = None;
-        if agent_token.is_cancelled() {
+        state.agent_token = None;
+        if stopped {
             let dropped = self.queue.drain().len();
             if dropped > 0 {
                 self.transcript.note(
@@ -362,13 +431,30 @@ impl AgentSession {
                 );
             }
         }
-        let context = self.resume.lock().clone();
+        for text in std::mem::take(&mut state.after_stop) {
+            self.queue.push(QueuedCommand::InjectUserMessage(text), CommandPriority::Normal);
+        }
+        let context = self
+            .resume
+            .lock()
+            .clone()
+            .filter(|c| !c.parent_token.as_ref().is_some_and(CancellationToken::is_cancelled));
         let runtime = tokio::runtime::Handle::try_current().ok();
         match (self.queue.is_empty(), context, runtime) {
             (false, Some(context), Some(runtime)) => {
                 // Stay "running": the resume takes over.
+                let token = self.reopen_for_resume(&context);
+                state.agent_token = Some(token.clone());
                 drop(state);
-                runtime.spawn(self.clone().resume_run(context));
+                runtime.spawn(self.clone().resume_run(context, token));
+            }
+            (false, _, _) => {
+                let dropped = self.queue.drain().len();
+                self.transcript.note(
+                    format!("{dropped} message(s) not delivered: the agent cannot be resumed"),
+                    NoteKind::Warning,
+                );
+                state.running = false;
             }
             _ => state.running = false,
         }
@@ -378,7 +464,7 @@ impl AgentSession {
     /// Runs detached (the parent already has the first result), so a sync
     /// agent is shown as a background agent from now on. It gets a fresh
     /// stop token: the turn that started the agent may be long over.
-    async fn resume_run(self: Arc<Self>, context: Arc<ResumeContext>) {
+    async fn resume_run(self: Arc<Self>, context: Arc<ResumeContext>, token: CancellationToken) {
         let context = match &context.worktree {
             Some((root, worktree)) if !worktree.exists() => {
                 match crate::agent_tool::create_worktree(root, self.id()).await {
@@ -393,6 +479,7 @@ impl AgentSession {
                             ctx,
                             config,
                             worktree: Some((root.clone(), created)),
+                            parent_token: context.parent_token.clone(),
                         })
                     }
                     None => {
@@ -410,12 +497,16 @@ impl AgentSession {
                             ctx,
                             config,
                             worktree: None,
+                            parent_token: context.parent_token.clone(),
                         })
                     }
                 }
             }
             _ => context,
         };
+        // The entry was reopened (with `token`) when the resume was decided;
+        // this starts the run's event plumbing on it. A stop that landed in
+        // between has cancelled `token`, so the loop returns at once.
         let (run, reregistered) = AgentRun::resume(
             self.registry.clone(),
             self.spec.clone(),
@@ -423,20 +514,16 @@ impl AgentSession {
             Some(self.transcript.clone()),
         );
         if reregistered {
+            // Pruned again in the meantime: put the handles back.
+            run.set_cancel_token(token.clone());
             self.attach();
         }
-        self.registry.extend_retention(self.id(), MESSAGED_RETENTION);
-        if self.registry.get(self.id()).is_some_and(|e| e.kind == AgentKind::Sync) {
-            self.registry.update(self.id(), |e| e.kind = AgentKind::Background);
-        }
-        let token = CancellationToken::new();
-        run.set_cancel_token(token.clone());
         let id = self.id().to_string();
-        let outcome = scope_agent(id.clone(), self.clone().run_to_end(context, run, token)).await;
-        // A background agent's monitor entry gets the new result too.
-        let tasks = claurst_core::tasks::global_registry();
-        if tasks.get(&id).is_some() {
-            tasks.append_output(&id, &crate::agent_tool::format_outcome(&outcome));
+        let outcome =
+            scope_agent(id.clone(), self.clone().run_to_end(context, run, token)).await;
+        // A background agent's monitor entry gets the new result and status.
+        if claurst_core::tasks::global_registry().get(&id).is_some() {
+            crate::agent_tool::report_background_completion(&id, self.name(), &outcome, None);
         }
     }
 }
@@ -453,17 +540,9 @@ impl Drop for RunningGuard {
         if !self.armed {
             return;
         }
-        let mut state = self.session.state.lock();
-        state.turn_token = None;
-        state.running = false;
         // The run's future was dropped (its parent was cancelled): the agent
-        // was stopped, so nothing queued is delivered.
-        let dropped = self.session.queue.drain().len();
-        if dropped > 0 {
-            self.session.transcript.note(
-                format!("{dropped} queued message(s) not delivered: the agent was stopped"),
-                NoteKind::Warning,
-            );
-        }
+        // was stopped. What was queued before is dropped; a message sent
+        // while it was stopping still resumes it.
+        self.session.end_run(true);
     }
 }

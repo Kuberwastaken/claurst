@@ -61,7 +61,7 @@ pub type AgentRunFn = Arc<
 
 /// Who a team member is, so the runner can register it in the live agent
 /// registry under the same id the team config records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TeamAgentIdentity {
     /// `agent-<index>@<team>`, as written to the team's config.json.
     pub agent_id: String,
@@ -69,7 +69,20 @@ pub struct TeamAgentIdentity {
     pub name: String,
     /// The (disambiguated) team name.
     pub team_id: String,
+    /// The member's TeamDelete token: cancelled when its team is deleted.
+    /// A member resumed later (the user messaged it) runs on a child of it,
+    /// so deleting the team still stops it.
+    pub team_cancel: CancellationToken,
 }
+
+/// Identities compare by who the member is, not by its token.
+impl PartialEq for TeamAgentIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.agent_id == other.agent_id && self.name == other.name && self.team_id == other.team_id
+    }
+}
+
+impl Eq for TeamAgentIdentity {}
 
 static AGENT_RUNNER: OnceCell<AgentRunFn> = OnceCell::new();
 
@@ -423,6 +436,7 @@ impl Tool for TeamCreateTool {
                     agent_id: format!("agent-{}@{}", i, team_name_inner),
                     name: agent_name.clone(),
                     team_id: team_name_inner.clone(),
+                    team_cancel: cancel.clone(),
                 };
 
                 async move {

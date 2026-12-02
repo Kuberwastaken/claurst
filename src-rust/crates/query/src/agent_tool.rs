@@ -473,6 +473,7 @@ impl Tool for AgentTool {
                 ctx: agent_ctx.clone(),
                 config: query_config.clone(),
                 worktree: git_root.clone().zip(worktree_path.clone()),
+                parent_token: None,
             });
             session.set_resume_context(ResumeContext {
                 client: context.client.clone(),
@@ -480,6 +481,7 @@ impl Tool for AgentTool {
                 ctx: context.ctx.clone(),
                 config: context.config.clone(),
                 worktree: context.worktree.clone(),
+                parent_token: None,
             });
 
             let description_bg = params.description.clone();
@@ -541,6 +543,7 @@ impl Tool for AgentTool {
             ctx: agent_ctx.clone(),
             config: query_config,
             worktree: git_root.zip(worktree_path),
+            parent_token: None,
         });
         session.set_resume_context(ResumeContext {
             client: context.client.clone(),
@@ -548,6 +551,7 @@ impl Tool for AgentTool {
             ctx: context.ctx.clone(),
             config: context.config.clone(),
             worktree: context.worktree.clone(),
+            parent_token: None,
         });
 
         // The run records its end before the worktree cleanup await, so a
@@ -670,7 +674,7 @@ fn move_agent_to_background(
 /// A background agent ended: store its result for the monitor tool, set the
 /// task status and (unless it was stopped on purpose) wake the session with
 /// a completion notice.
-fn report_background_completion(
+pub(crate) fn report_background_completion(
     agent_id: &str,
     description: &str,
     outcome: &QueryOutcome,
@@ -900,6 +904,7 @@ pub(crate) async fn run_team_member(
         ctx: member_ctx,
         config: query_config,
         worktree: None,
+        parent_token: Some(identity.team_cancel.clone()),
     });
     session.set_resume_context(ResumeContext {
         client: context.client.clone(),
@@ -907,6 +912,7 @@ pub(crate) async fn run_team_member(
         ctx: context.ctx.clone(),
         config: context.config.clone(),
         worktree: None,
+        parent_token: Some(identity.team_cancel.clone()),
     });
     // If TeamDelete drops this future mid-run, dropping the run marks the
     // member stopped.

@@ -6791,6 +6791,22 @@ pub mod tasks {
             self.update_status(id, TaskStatus::Completed);
         }
 
+        /// Run a finished task again (a resumed sub-agent): back to
+        /// `Running` with a fresh cancellation token, so `cancel` (the
+        /// monitor tool) stops the new run. Unlike `update_status` this also
+        /// revives a `Cancelled` task. Returns `false` for unknown ids.
+        pub fn restart(&self, id: &str, token: CancellationToken) -> bool {
+            match self.tasks.get_mut(id) {
+                Some(mut entry) => {
+                    entry.status = TaskStatus::Running;
+                    entry.completed_at = None;
+                    entry.cancel_token = Some(token);
+                    true
+                }
+                None => false,
+            }
+        }
+
         /// Attach a cancellation token to a task so it can later be signalled by
         /// [`TaskRegistry::cancel`].  No-op if the ID is unknown.
         pub fn set_cancel_token(&self, id: &str, token: CancellationToken) {

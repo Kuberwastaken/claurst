@@ -349,6 +349,7 @@ async fn team_member_registers_under_its_config_id_and_ends_done() {
         agent_id: "agent-0@e2e-team".to_string(),
         name: "e2e team member".to_string(),
         team_id: "e2e-team".to_string(),
+        team_cancel: tokio_util::sync::CancellationToken::new(),
     };
     let text = scope_agent(
         "lead-agent".to_string(),
@@ -1003,4 +1004,240 @@ async fn provider_path_cancel_abandons_the_running_tool_at_once() {
     if let Ok(out) = std::process::Command::new("pgrep").arg("-f").arg("sleep 31340").output() {
         assert!(out.stdout.is_empty(), "sleep still running");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 fix round 1
+// ---------------------------------------------------------------------------
+
+/// M2: messaging a finished agent reopens its entry with the new stop token
+/// at once (before the resumed run starts), so a stop issued right away
+/// reaches the new run: it ends Stopped without asking the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_right_after_a_resume_reaches_the_new_run() {
+    let (address, bodies) =
+        serve_recorded(vec![Step::Text("first"), Step::Text("must not be asked")]).await;
+    let ctx = context_for(address);
+    let result = crate::agent_tool::AgentTool
+        .execute(agent_input("fr1 resume race", false), &ctx)
+        .await;
+    assert_eq!(result.content, "first");
+    let id = entry_named("fr1 resume race").unwrap().id;
+    let session = session_of(&id);
+    let registry = global_agent_registry();
+    assert_eq!(session.deliver("again", crate::DeliveryMode::Queued), crate::Delivery::Resumed);
+    // Synchronously after deliver: running, with a token a stop can cancel.
+    let e = registry.get(&id).unwrap();
+    assert_eq!(e.status, AgentStatus::Running);
+    assert!(registry.cancel(&id), "the stop finds the new run's token");
+    let e = wait_for("fr1 resume race", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Stopped);
+    for _ in 0..100 {
+        if !session.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!session.is_running());
+    assert_eq!(bodies.lock().unwrap().len(), 1, "the stopped resume never asked the model");
+}
+
+/// M1: a message sent while an agent is being stopped is not dropped with
+/// the input queued before the stop: the agent resumes with it once the
+/// stopped run has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_while_stopping_resumes_the_agent() {
+    let (address, bodies) =
+        serve_recorded(vec![Step::Hang, Step::Text("resumed after the stop")]).await;
+    let ctx = context_for(address);
+    let id = start_background(&ctx, "fr1 after stop").await;
+    wait_requests(&bodies, 1).await;
+    let session = session_of(&id);
+    assert_eq!(session.deliver("queued before the stop", crate::DeliveryMode::Queued), crate::Delivery::Queued);
+    assert!(global_agent_registry().cancel(&id));
+    let delivery = session.deliver("sent after the stop", crate::DeliveryMode::Queued);
+    // Normally the run is still ending; if it already ended, it resumes.
+    assert!(
+        matches!(delivery, crate::Delivery::AfterStop | crate::Delivery::Resumed),
+        "{delivery:?}"
+    );
+    let e = wait_for("fr1 after stop", |e| {
+        e.status == AgentStatus::Done && e.result_preview.as_deref() == Some("resumed after the stop")
+    })
+    .await;
+    assert_eq!(e.id, id);
+    let second = request_texts(&bodies.lock().unwrap()[1]);
+    assert!(position_of(&second, "sent after the stop") > 0);
+    assert!(
+        !second.iter().any(|t| t.contains("queued before the stop")),
+        "input queued before the stop is dropped: {second:#?}"
+    );
+    let notes: Vec<String> = session.transcript().lock().notes.iter().map(|n| n.text.clone()).collect();
+    assert!(notes.iter().any(|n| n.contains("1 queued message(s) not delivered")), "{notes:?}");
+}
+
+/// M7: a running agent with input queued shows Waiting until its loop
+/// delivers the input, then Running again.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_input_shows_waiting_until_delivered() {
+    let gate1 = Arc::new(tokio::sync::Notify::new());
+    let gate2 = Arc::new(tokio::sync::Notify::new());
+    let (address, bodies) = serve_recorded(vec![
+        Step::Gated(gate1.clone(), Box::new(Step::Tool { name: "Glob", args: r#"{"pattern":"*.none"}"# })),
+        Step::Gated(gate2.clone(), Box::new(Step::Text("done"))),
+    ])
+    .await;
+    let ctx = context_for(address);
+    let id = start_background(&ctx, "fr1 waiting").await;
+    wait_requests(&bodies, 1).await;
+    let session = session_of(&id);
+    assert_eq!(global_agent_registry().get(&id).unwrap().status, AgentStatus::Running);
+    assert_eq!(session.deliver("a note", crate::DeliveryMode::Queued), crate::Delivery::Queued);
+    assert_eq!(global_agent_registry().get(&id).unwrap().status, AgentStatus::Waiting);
+    gate1.notify_one();
+    wait_requests(&bodies, 2).await;
+    let e = wait_for("fr1 waiting", |e| e.status == AgentStatus::Running).await;
+    assert_eq!(e.status, AgentStatus::Running, "delivered: running again");
+    gate2.notify_one();
+    let e = wait_for("fr1 waiting", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Done);
+}
+
+/// M8: a resumed team member runs on a child of its TeamDelete token, so
+/// deleting the team stops it; once the team is deleted it is not resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_team_member_still_stops_with_its_team() {
+    let (address, _bodies) = serve_recorded(vec![Step::Text("member done"), Step::Hang]).await;
+    let ctx = Arc::new(context_for(address));
+    let team_cancel = tokio_util::sync::CancellationToken::new();
+    let identity = claurst_tools::TeamAgentIdentity {
+        agent_id: "agent-0@fr1-team".to_string(),
+        name: "fr1 member".to_string(),
+        team_id: "fr1-team".to_string(),
+        team_cancel: team_cancel.clone(),
+    };
+    let text = crate::agent_tool::run_team_member(
+        "fr1-team/fr1 member".to_string(),
+        "do the thing".to_string(),
+        None,
+        None,
+        Some(2),
+        ctx,
+        identity,
+    )
+    .await;
+    assert_eq!(text, "member done");
+    let session = session_of("agent-0@fr1-team");
+    assert_eq!(session.deliver("more please", crate::DeliveryMode::Queued), crate::Delivery::Resumed);
+    wait_for("fr1 member", |e| e.status == AgentStatus::Running).await;
+    team_cancel.cancel(); // TeamDelete
+    let e = wait_for("fr1 member", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Stopped, "deleting the team stops the resumed member");
+    for _ in 0..100 {
+        if !session.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(
+        session.deliver("again", crate::DeliveryMode::Queued),
+        crate::Delivery::Refused(reason) if reason.contains("team was deleted")
+    ));
+}
+
+/// M9: the monitor store follows a resumed background agent: running again
+/// with the new token, so `monitor cancel` stops the resumed run.
+#[tokio::test(flavor = "multi_thread")]
+async fn monitor_cancel_stops_a_resumed_agent() {
+    let (address, _bodies) = serve_recorded(vec![Step::Text("first"), Step::Hang]).await;
+    let ctx = context_for(address);
+    let id = start_background(&ctx, "fr1 monitor").await;
+    wait_for("fr1 monitor", |e| e.status == AgentStatus::Done).await;
+    let tasks = claurst_core::tasks::global_registry();
+    for _ in 0..200 {
+        if tasks.get(&id).is_some_and(|t| !t.is_running()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(tasks.get(&id).unwrap().status, claurst_core::tasks::TaskStatus::Completed);
+    assert_eq!(session_of(&id).deliver("go on", crate::DeliveryMode::Queued), crate::Delivery::Resumed);
+    assert_eq!(tasks.get(&id).unwrap().status, claurst_core::tasks::TaskStatus::Running, "monitor sees it running");
+    wait_for("fr1 monitor", |e| e.status == AgentStatus::Running).await;
+    tasks.cancel(&id); // the monitor tool's cancel
+    let e = wait_for("fr1 monitor", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Stopped);
+    assert_eq!(tasks.get(&id).unwrap().status, claurst_core::tasks::TaskStatus::Cancelled);
+}
+
+/// Review "cannot verify" 1: a run dropped while its tool call ran leaves a
+/// tool_use with no result in the history. Resuming repairs it before the
+/// next request: on the provider path the request answers the call before
+/// the new message; for the Anthropic API the same history normalizes to an
+/// assistant tool_use followed by a user tool_result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_tool_call_is_answered_before_a_resume() {
+    let (address, bodies) = serve_recorded(vec![
+        Step::Tool { name: "Bash", args: r#"{"command":"sleep 31342"}"# },
+        Step::Text("picked up again"),
+    ])
+    .await;
+    let mut ctx = context_for(address);
+    ctx.permission_handler = Arc::new(AllowAllHandler);
+    ctx.working_dir = std::env::temp_dir();
+    let task = tokio::spawn(async move {
+        crate::agent_tool::AgentTool
+            .execute(agent_input("fr1 dangling", false), &ctx)
+            .await
+    });
+    wait_for("fr1 dangling", |e| {
+        matches!(&e.activity, claurst_core::agent_registry::AgentActivity::Tool(n) if n == "Bash")
+    })
+    .await;
+    task.abort(); // the parent drops the call mid-tool
+    let e = wait_for("fr1 dangling", |e| e.status.is_terminal()).await;
+    let session = session_of(&e.id);
+    let mut history = None;
+    for _ in 0..200 {
+        history = session.history();
+        if history.is_some() && !session.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let history = history.expect("history free after the drop");
+    let last = history.last().unwrap();
+    assert_eq!(last.role, claurst_core::types::Role::Assistant);
+    assert!(!last.get_tool_use_blocks().is_empty(), "a dangling tool_use: {history:#?}");
+
+    // Anthropic shape: the request-boundary pass answers it.
+    let mut with_message = history.clone();
+    with_message.push(claurst_core::types::Message::user("continue"));
+    let repaired = claurst_api::normalize_anthropic_messages(&crate::sanitize_history(with_message));
+    let n = repaired.len();
+    assert_eq!(repaired[n - 2].role, claurst_core::types::Role::Assistant);
+    let answer = repaired[n - 1].content_blocks();
+    assert!(
+        matches!(answer.first(), Some(claurst_core::types::ContentBlock::ToolResult { .. })),
+        "tool_result first in the next user message: {answer:#?}"
+    );
+    assert!(repaired[n - 1].get_all_text().contains("continue") || format!("{answer:?}").contains("continue"));
+
+    // Provider shape, end to end: the resume request answers call_1 first.
+    assert_eq!(session.deliver("continue", crate::DeliveryMode::Queued), crate::Delivery::Resumed);
+    wait_for("fr1 dangling", |e| e.status == AgentStatus::Done).await;
+    let body = bodies.lock().unwrap()[1].clone();
+    let messages = body["messages"].as_array().unwrap();
+    let call = messages
+        .iter()
+        .position(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+        .expect("the tool call is in the history");
+    assert_eq!(messages[call + 1]["role"], "tool", "{messages:#?}");
+    assert_eq!(messages[call + 1]["tool_call_id"], "call_1");
+    let texts = request_texts(&body);
+    let message_at = texts
+        .iter()
+        .rposition(|t| t.starts_with("user:") && t.contains("continue"))
+        .unwrap_or_else(|| panic!("{texts:#?}"));
+    assert!(message_at > call + 1, "the message comes after the answered call: {texts:#?}");
 }

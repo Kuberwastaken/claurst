@@ -518,6 +518,31 @@ impl AgentRegistry {
         reopened
     }
 
+    /// [`reopen`](Self::reopen) and attach `token` as the agent's cancel
+    /// token in the same step, so a stop issued right after the reopen
+    /// always reaches the new run (never the old run's token). Returns
+    /// `false` (and changes nothing) when the agent is unknown or running.
+    pub fn reopen_with_cancel_token(&self, id: &str, token: CancellationToken) -> bool {
+        let reopened = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) if entry.status.is_terminal() => {
+                    entry.status = AgentStatus::Running;
+                    entry.ended_at = None;
+                    entry.activity = AgentActivity::Starting;
+                    entry.result_preview = None;
+                    entry.handles.cancel_token = Some(token);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if reopened {
+            self.emit(AgentRegistryEvent::Resumed { id: id.to_string() });
+        }
+        reopened
+    }
+
     /// Keep the agent visible (and resumable) for at least `extension`
     /// beyond the registry retention after its end. Never shortens an
     /// extension already granted. Returns `false` for unknown ids.
@@ -1111,6 +1136,23 @@ mod tests {
         assert_eq!(events.try_recv().unwrap(), AgentRegistryEvent::Finished { id: "s0".into(), status: AgentStatus::Stopped });
         assert_eq!(events.try_recv().unwrap(), AgentRegistryEvent::Dismissed { id: "s0".into() });
         assert!(!r.dismiss("s0"));
+    }
+
+    #[test]
+    fn reopen_with_cancel_token_installs_the_new_token_atomically() {
+        let r = reg();
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Background), CostTracker::new(), t0());
+        let old = CancellationToken::new();
+        r.set_cancel_token("a", old.clone());
+        let new = CancellationToken::new();
+        assert!(!r.reopen_with_cancel_token("a", new.clone()), "running: nothing to reopen");
+        r.finish_at("a", AgentStatus::Done, None, t0());
+        assert!(r.reopen_with_cancel_token("a", new.clone()));
+        assert_eq!(r.get("a").unwrap().status, AgentStatus::Running);
+        assert!(r.cancel("a"));
+        assert!(new.is_cancelled(), "the stop reaches the new run");
+        assert!(!old.is_cancelled(), "not the old run's token");
+        assert!(!r.reopen_with_cancel_token("missing", CancellationToken::new()));
     }
 
     #[test]

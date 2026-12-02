@@ -180,6 +180,17 @@ pub fn apply_query_event(
         QueryEvent::MessageCommitted(message) if message.role == Role::Assistant => {
             registry.update(agent_id, |e| e.turns += 1);
         }
+        QueryEvent::InputInjected(_) => {
+            // The input the agent was waiting with has been delivered.
+            if registry.get(agent_id).is_some_and(|e| e.status == AgentStatus::Waiting)
+                && registry.set_status(agent_id, AgentStatus::Running)
+            {
+                publish_agent_event(AgentEvent {
+                    agent_id: agent_id.to_string(),
+                    kind: AgentEventKind::StatusChanged(AgentStatus::Running),
+                });
+            }
+        }
         QueryEvent::Retry {
             attempt,
             max_attempts,
@@ -360,7 +371,8 @@ impl AgentRun {
     }
 
     /// Run a finished agent again under the same id: its registry entry is
-    /// reopened (counters, usage and handles kept). If the entry has been
+    /// reopened (counters, usage and handles kept), unless the caller already
+    /// reopened it (`AgentRegistry::reopen_with_cancel_token`). If the entry has been
     /// pruned meanwhile it is registered again from `spec` with the same
     /// tracker; the caller re-attaches its handles. Returns the run and
     /// whether the entry had to be registered again.
@@ -373,9 +385,11 @@ impl AgentRun {
         let id = spec.id.clone();
         let reregistered = if registry.reopen(&id) {
             false
+        } else if registry.get(&id).is_some_and(|e| !e.status.is_terminal()) {
+            // Already reopened (with its new stop token) by the caller.
+            false
         } else {
-            // Not reopenable: pruned (or, defensively, still marked
-            // running by a run that is ending). Register it afresh.
+            // Pruned meanwhile: register it afresh.
             registry.register(spec, cost_tracker.clone());
             true
         };
