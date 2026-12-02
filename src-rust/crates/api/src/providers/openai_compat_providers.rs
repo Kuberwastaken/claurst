@@ -139,8 +139,28 @@ pub fn llama_cpp() -> OpenAiCompatProvider {
 // ---------------------------------------------------------------------------
 // Remote / cloud providers (API key required)
 // ---------------------------------------------------------------------------
-/// Custom OpenAI-compatible provider supplied by the user.
+/// Custom OpenAI-compatible provider supplied by the user, requesting
+/// stream usage (see [`custom_openai_with_options`]).
 pub fn custom_openai_with_url(base_url: impl Into<String>) -> OpenAiCompatProvider {
+    custom_openai_with_options(base_url, true)
+}
+
+/// Settings key (under `providers.custom-openai.options`) that turns the
+/// stream usage request off: `"include_usage": false`.
+pub const CUSTOM_OPENAI_INCLUDE_USAGE_OPTION: &str = "include_usage";
+
+/// Custom OpenAI-compatible provider supplied by the user.
+///
+/// With `include_usage` the streaming request carries
+/// `"stream_options": {"include_usage": true}`, so the server sends a final
+/// usage chunk and token counts and cost (session footer, per-agent usage)
+/// are not stuck at zero. OpenAI-compatible servers (vLLM, SGLang,
+/// llama.cpp, Ollama, LM Studio) accept it; a strict server that rejects
+/// unknown request fields can be served with it off.
+pub fn custom_openai_with_options(
+    base_url: impl Into<String>,
+    include_usage: bool,
+) -> OpenAiCompatProvider {
     let key = std::env::var("CUSTOM_OPENAI_API_KEY").unwrap_or_default();
 
     OpenAiCompatProvider::new(
@@ -148,17 +168,27 @@ pub fn custom_openai_with_url(base_url: impl Into<String>) -> OpenAiCompatProvid
         "Custom OpenAI-Compatible",
         base_url.into(),
     )
-    // Ask for the final usage chunk so token counts and cost (session
-    // footer, per-agent usage) are not stuck at zero. OpenAI-compatible
-    // servers (vLLM, SGLang, llama.cpp, Ollama, LM Studio) accept it.
     .with_quirks(ProviderQuirks {
-        include_usage_in_stream: true,
+        include_usage_in_stream: include_usage,
         ..Default::default()
     })
     .with_api_key(key)
 }
 
-/// Custom OpenAI-compatible provider supplied by the user.
+/// Whether the custom-openai provider requests stream usage: the
+/// `providers.custom-openai.options.include_usage` setting, default `true`.
+/// A non-boolean value is ignored (the default applies).
+pub fn custom_openai_include_usage(settings: &Settings) -> bool {
+    settings
+        .providers
+        .get("custom-openai")
+        .and_then(|config| config.options.get(CUSTOM_OPENAI_INCLUDE_USAGE_OPTION))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
+/// Custom OpenAI-compatible provider supplied by the user, configured from
+/// settings (`providers.custom-openai`: `api_base`, `options.include_usage`).
 pub fn custom_openai() -> OpenAiCompatProvider {
     let settings = Settings::load_sync().unwrap_or_default();
     let base_url = settings
@@ -168,7 +198,7 @@ pub fn custom_openai() -> OpenAiCompatProvider {
         .filter(|url| !url.trim().is_empty())
         .unwrap_or("http://localhost:11434/v1");
 
-    custom_openai_with_url(base_url)
+    custom_openai_with_options(base_url, custom_openai_include_usage(&settings))
 }
 
 /// DeepSeek V4 — supports reasoning output via `reasoning_content` field.
@@ -633,6 +663,24 @@ mod tests {
     fn custom_openai_requests_stream_usage() {
         let provider = custom_openai_with_url("http://127.0.0.1:8000/v1");
         assert!(provider.requests_stream_usage());
+    }
+
+    /// Ruling C1: stream usage is requested by default and can be turned
+    /// off in settings (`providers.custom-openai.options.include_usage`).
+    #[test]
+    fn custom_openai_stream_usage_can_be_turned_off_in_settings() {
+        let parse = |json: &str| -> Settings { serde_json::from_str(json).unwrap() };
+        assert!(custom_openai_include_usage(&Settings::default()), "default on");
+        assert!(custom_openai_include_usage(&parse(
+            r#"{"providers":{"custom-openai":{"api_base":"http://127.0.0.1:8000/v1"}}}"#
+        )));
+        let off = parse(r#"{"providers":{"custom-openai":{"options":{"include_usage":false}}}}"#);
+        assert!(!custom_openai_include_usage(&off));
+        assert!(custom_openai_include_usage(&parse(
+            r#"{"providers":{"custom-openai":{"options":{"include_usage":"no"}}}}"#
+        )), "a non-boolean value is ignored");
+        assert!(!custom_openai_with_options("http://127.0.0.1:8000/v1", false).requests_stream_usage());
+        assert!(custom_openai_with_options("http://127.0.0.1:8000/v1", true).requests_stream_usage());
     }
 
     #[test]
