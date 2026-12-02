@@ -334,6 +334,15 @@ impl AgentRegistry {
     ) -> String {
         self.prune_expired(now);
         let id = spec.id.clone();
+        // Ids are unique (UUIDs, `agent-<i>@<team>` with unique team
+        // names); should one be reused, the old entry is announced as
+        // removed so subscribers do not keep a stale row.
+        if let Some(old) = self.entries.write().remove(&id) {
+            self.emit(AgentRegistryEvent::Removed {
+                id: id.clone(),
+                status: old.status,
+            });
+        }
         let entry = AgentEntry {
             id: spec.id,
             name: spec.name,
@@ -356,15 +365,52 @@ impl AgentRegistry {
         id
     }
 
-    /// Apply `f` to a live entry and notify subscribers. Returns `false` (and
-    /// does nothing) when the id is unknown or the agent already ended, so a
-    /// late progress event can never revive a finished agent.
+    /// Apply `f` to a live entry's progress fields and notify subscribers.
+    /// Returns `false` (and does nothing) when the id is unknown or the
+    /// agent already ended, so a late progress event can never revive a
+    /// finished agent. Ending an agent goes through [`finish`](Self::finish)
+    /// and status changes through [`set_status`](Self::set_status): a
+    /// status or end time changed by `f` is put back, so an entry can never
+    /// be terminal without an end time (it would never expire).
     pub fn update(&self, id: &str, f: impl FnOnce(&mut AgentEntry)) -> bool {
         let changed = {
             let mut entries = self.entries.write();
             match entries.get_mut(id) {
                 Some(entry) if !entry.status.is_terminal() => {
+                    let status = entry.status.clone();
+                    let ended_at = entry.ended_at;
                     f(entry);
+                    if entry.status != status || entry.ended_at != ended_at {
+                        tracing::warn!(
+                            agent_id = id,
+                            "AgentRegistry::update may not change status or end time; use set_status/finish"
+                        );
+                        entry.status = status;
+                        entry.ended_at = ended_at;
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.emit(AgentRegistryEvent::Updated { id: id.to_string() });
+        }
+        changed
+    }
+
+    /// Move a live agent between the non-terminal states (running /
+    /// waiting). Terminal states go through [`finish`](Self::finish);
+    /// returns `false` for them, for unknown ids and for ended agents.
+    pub fn set_status(&self, id: &str, status: AgentStatus) -> bool {
+        if status.is_terminal() {
+            return false;
+        }
+        let changed = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) if !entry.status.is_terminal() => {
+                    entry.status = status;
                     true
                 }
                 _ => false,
@@ -697,6 +743,54 @@ mod tests {
         assert!(!r.update("a", |e| e.turns = 99), "ended agents take no progress");
         assert_eq!(r.get("a").unwrap().turns, 0);
         assert_eq!(r.running_count(), 0);
+    }
+
+    #[test]
+    fn update_cannot_end_an_agent_and_set_status_is_non_terminal_only() {
+        let r = reg();
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Background), CostTracker::new(), t0());
+        // A closure that tries to end the agent keeps its other changes,
+        // but the status and end time are put back.
+        assert!(r.update("a", |e| {
+            e.turns = 4;
+            e.status = AgentStatus::Done;
+        }));
+        let e = r.get("a").unwrap();
+        assert_eq!(e.status, AgentStatus::Running);
+        assert!(e.ended_at.is_none());
+        assert_eq!(e.turns, 4);
+
+        assert!(r.set_status("a", AgentStatus::Waiting));
+        assert_eq!(r.get("a").unwrap().status, AgentStatus::Waiting);
+        assert!(!r.set_status("a", AgentStatus::Done), "ending goes through finish");
+        assert!(r.set_status("a", AgentStatus::Running));
+        r.finish_at("a", AgentStatus::Done, None, t0());
+        assert!(!r.set_status("a", AgentStatus::Running), "ended agents stay ended");
+        // The finished entry expires normally.
+        assert_eq!(r.prune_expired(t0() + Duration::seconds(30)).len(), 1);
+        assert!(!r.set_status("missing", AgentStatus::Waiting));
+    }
+
+    #[test]
+    fn re_registering_an_id_announces_the_replaced_entry() {
+        let r = reg();
+        let mut rx = r.subscribe();
+        r.register_at(AgentSpec::new("dup", "old", AgentKind::Sync), CostTracker::new(), t0());
+        r.register_at(AgentSpec::new("dup", "new", AgentKind::Sync), CostTracker::new(), t0());
+        let got: Vec<AgentRegistryEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            got,
+            vec![
+                AgentRegistryEvent::Registered { id: "dup".into() },
+                AgentRegistryEvent::Removed {
+                    id: "dup".into(),
+                    status: AgentStatus::Running
+                },
+                AgentRegistryEvent::Registered { id: "dup".into() },
+            ]
+        );
+        assert_eq!(r.get("dup").unwrap().name, "new");
+        assert_eq!(r.snapshot().len(), 1);
     }
 
     #[test]

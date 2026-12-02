@@ -730,7 +730,7 @@ mod tests {
                 start + chrono::Duration::milliseconds(i as i64),
             );
         }
-        registry.update("id-Aristotle", |e| e.status = LiveStatus::Waiting);
+        registry.set_status("id-Aristotle", LiveStatus::Waiting);
         registry.finish("id-Plato", LiveStatus::Done, None);
         app.agents_panel = crate::agents_panel::AgentsPanelState::with_registry(registry);
 
