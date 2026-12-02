@@ -125,6 +125,10 @@ pub struct AgentsPanelState {
     /// neighbour when the selected agent leaves.
     last_index: usize,
     tasks_hint_until: Option<DateTime<Utc>>,
+    /// Ids of agents that ended `Done` and were still in the registry at
+    /// the last tick. If the change subscription lags (events lost), a Done
+    /// agent gone from the registry since then still starts the hint.
+    done_ids: std::collections::HashSet<String>,
     /// Where the panel was drawn last frame (zero height when empty).
     pub last_area: Cell<Rect>,
 }
@@ -145,6 +149,7 @@ impl AgentsPanelState {
             selected_id: None,
             last_index: 0,
             tasks_hint_until: None,
+            done_ids: std::collections::HashSet::new(),
             last_area: Cell::new(Rect::default()),
         }
     }
@@ -162,17 +167,32 @@ impl AgentsPanelState {
     /// successful agent left, keep the selection on a real row.
     pub fn tick(&mut self, now: DateTime<Utc>) {
         self.registry.prune_expired(now);
+        let mut lagged = false;
         loop {
             match self.events.try_recv() {
                 Ok(AgentRegistryEvent::Removed {
                     status: AgentStatus::Done,
                     ..
                 }) => self.tasks_hint_until = Some(now + TASKS_HINT_DURATION),
-                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => lagged = true,
                 Err(broadcast::error::TryRecvError::Empty)
                 | Err(broadcast::error::TryRecvError::Closed) => break,
             }
         }
+        let snapshot = self.registry.snapshot();
+        if lagged {
+            let still_there: std::collections::HashSet<&str> =
+                snapshot.iter().map(|e| e.id.as_str()).collect();
+            if self.done_ids.iter().any(|id| !still_there.contains(id.as_str())) {
+                self.tasks_hint_until = Some(now + TASKS_HINT_DURATION);
+            }
+        }
+        self.done_ids = snapshot
+            .into_iter()
+            .filter(|e| e.status == AgentStatus::Done)
+            .map(|e| e.id)
+            .collect();
         if self
             .tasks_hint_until
             .is_some_and(|until| now >= until)
@@ -946,6 +966,28 @@ mod tests {
         assert_eq!(a.turns_completed, 3);
         assert_eq!(a.model_name.as_deref(), Some("anthropic/claude-sonnet-4-5"));
         assert!((a.cost_usd - 3.0).abs() < 1e-9);
+    }
+
+    /// More registry events than the subscription holds between two ticks:
+    /// the Removed{Done} event is lost, the hint still starts.
+    #[test]
+    fn lagged_subscription_still_starts_the_tasks_hint() {
+        let r = registry();
+        add(&r, "ok", AgentKind::Background, None, t0());
+        add(&r, "busy", AgentKind::Background, None, t0());
+        r.finish_at("ok", AgentStatus::Done, None, t0());
+        let mut state = AgentsPanelState::with_registry(r.clone());
+        state.tick(t0() + Duration::seconds(1));
+        assert!(!state.tasks_hint_visible(t0() + Duration::seconds(1)));
+
+        r.prune_expired(t0() + Duration::seconds(31));
+        assert!(r.get("ok").is_none());
+        for i in 0..1_500u32 {
+            r.set_activity("busy", AgentActivity::Tool(format!("t{i}")));
+        }
+        let now = t0() + Duration::seconds(32);
+        state.tick(now);
+        assert!(state.tasks_hint_visible(now), "hint despite the lost event");
     }
 
     #[test]
