@@ -1,0 +1,20 @@
+{
+  "description": "claurst-watcher: log session, tool and stop events to the watcher log (never blocks)",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "python3 \"$CLAUDE_PLUGIN_ROOT\"/bin/watch_hook.py", "timeout": 5 }] }
+    ],
+    "PreToolUse": [
+      { "hooks": [{ "type": "command", "command": "python3 \"$CLAUDE_PLUGIN_ROOT\"/bin/watch_hook.py", "timeout": 5 }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "python3 \"$CLAUDE_PLUGIN_ROOT\"/bin/watch_hook.py", "timeout": 5 }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "python3 \"$CLAUDE_PLUGIN_ROOT\"/bin/watch_hook.py", "timeout": 5 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python3 \"$CLAUDE_PLUGIN_ROOT\"/bin/watch_hook.py", "timeout": 5 }] }
+    ]
+  }
+}
