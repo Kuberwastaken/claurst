@@ -426,6 +426,7 @@ impl App {
             "new" => true,
             "clear" => {
                 self.messages.clear();
+                self.messages_replaced();
                 self.system_annotations.clear();
                 self.display_messages.clear();
                 self.streaming_text.clear();

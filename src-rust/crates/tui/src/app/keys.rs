@@ -2079,6 +2079,7 @@ impl App {
                         if let Some(idx) = position.checked_sub(self.rewind_archive_len) {
                             // Truncate conversation to the selected message index.
                             self.messages.truncate(idx);
+                            self.messages_replaced();
                             // Remove system annotations placed after the truncation point.
                             self.system_annotations.retain(|a| a.after_index <= idx);
                         }

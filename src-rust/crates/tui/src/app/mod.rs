@@ -249,6 +249,10 @@ pub struct App {
     /// Incremented whenever transcript-visible state changes so rendering can
     /// reuse cached layout between keystrokes.
     pub transcript_version: Cell<u64>,
+    /// Bumped whenever the message list is cleared, truncated or replaced
+    /// (/clear, rewind, compaction, session switch or resume): a render
+    /// cache keyed by the list's address and length must never survive it.
+    pub messages_epoch: u64,
 
     // ---- New overlay / notification fields --------------------------------
 
@@ -776,6 +780,7 @@ impl App {
             last_turn_verb: None,
             turn_metadata: Vec::new(),
             transcript_version: Cell::new(0),
+            messages_epoch: 0,
             help_overlay: {
                 let mut overlay = HelpOverlay::new();
                 overlay.populate_from_commands(help_overlay_entries());

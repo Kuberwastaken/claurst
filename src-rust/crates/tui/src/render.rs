@@ -519,6 +519,14 @@ struct CompletedMsgCacheKey {
     /// that starts or ends re-keys the entry; streaming text does not.
     tool_blocks: u64,
     accent: Color,
+    /// [`App::messages_epoch`]: the list was cleared, truncated or replaced.
+    messages_epoch: u64,
+    /// Where the live turn starts, and a cheap identity of its committed
+    /// messages (prompt text, each message's content address and size, uuid):
+    /// the entry holds the live turn's committed part, so a different turn
+    /// at the same list address and length must miss.
+    live_turn_start: usize,
+    live_turn: u64,
 }
 
 /// The committed part of a streaming transcript: every turn before the live
@@ -2354,6 +2362,40 @@ fn render_message_segments(app: &App, width: u16) -> Vec<Rc<Vec<RenderedLineItem
     vec![items]
 }
 
+/// A cheap identity of the live turn's committed messages: the prompt's
+/// text (bounded) and, per message, its uuid and the address and size of
+/// its content. O(messages of the live turn), no rendering.
+fn live_turn_key(messages: &[claurst_core::types::Message], start: usize) -> u64 {
+    use claurst_core::types::MessageContent;
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (i, m) in messages.iter().enumerate().skip(start) {
+        m.uuid.hash(&mut h);
+        match &m.content {
+            MessageContent::Text(text) => {
+                (text.as_ptr() as usize, text.len()).hash(&mut h);
+                if i == start {
+                    text.get(..text.len().min(4096)).unwrap_or(text).hash(&mut h);
+                }
+            }
+            MessageContent::Blocks(blocks) => {
+                (blocks.as_ptr() as usize, blocks.len()).hash(&mut h);
+                if i == start {
+                    m.get_all_text().chars().take(4096).collect::<String>().hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Drop the main transcript's render caches (the message list was cleared,
+/// truncated or replaced).
+pub(crate) fn clear_message_caches() {
+    MESSAGE_LINES_CACHE.with(|c| *c.borrow_mut() = None);
+    COMPLETED_MSG_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
 /// A cheap signature of the tool blocks as drawn (no rendering).
 fn tool_blocks_key(blocks: &[ToolUseBlock]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -2432,6 +2474,12 @@ fn build_committed_split(
 /// at a turn boundary, `prefix ++ tail` is identical to `build_all_items` — no
 /// ghosting, no missing content.
 fn render_streaming_items(app: &App, width: u16) -> Vec<Rc<Vec<RenderedLineItem>>> {
+    // The live turn starts at the last user message.
+    let live_turn_start = app
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
     // The committed part is keyed by identity and the drawn tool blocks
     // (NOT by `transcript_version`, which bumps on every streaming token and
     // would churn the entry away each frame, issue #222): during streaming
@@ -2447,6 +2495,9 @@ fn render_streaming_items(app: &App, width: u16) -> Vec<Rc<Vec<RenderedLineItem>
         thinking_expanded: thinking_expanded_key(&app.thinking_expanded),
         tool_blocks: tool_blocks_key(&app.tool_use_blocks),
         accent: app.accent_color,
+        messages_epoch: app.messages_epoch,
+        live_turn_start,
+        live_turn: live_turn_key(&app.messages, live_turn_start),
     };
     let cached = COMPLETED_MSG_CACHE.with(|cache| {
         cache.borrow().as_ref().filter(|c| c.key == key).cloned()
@@ -5613,5 +5664,106 @@ mod sticky_header_tests {
             full.iter().map(|i| i.search_text.clone()).collect::<Vec<_>>()
         );
         assert_eq!(prefix_cache_counts(), (6, 2));
+    }
+}
+
+/// RP-1: the cached committed part of the live turn never outlives the
+/// message list it was built from (/clear, rewind, compaction).
+#[cfg(test)]
+mod stale_live_turn_tests {
+    use super::*;
+    use crate::app::App;
+    use claurst_core::config::Config;
+    use claurst_core::cost::CostTracker;
+    use claurst_core::types::Message;
+
+    fn text(app: &App) -> String {
+        render_message_items(app, 100)
+            .iter()
+            .map(|i| i.search_text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The reviewer's probe: clear the list in place (same buffer, same
+    /// length after the next push) and stream a new first turn.
+    #[test]
+    fn a_cleared_list_never_shows_the_previous_prompt() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.messages.push(Message::user("FIRST-PROMPT-AAA"));
+        app.is_streaming = true;
+        app.streaming_text = "streaming one".into();
+        reset_render_caches();
+        assert!(text(&app).contains("FIRST-PROMPT-AAA"));
+        // Raw clear, as the probe does (no epoch bump): the live-turn
+        // identity in the key still tells the turns apart.
+        app.messages.clear();
+        app.system_annotations.clear();
+        app.tool_use_blocks.clear();
+        app.messages.push(Message::user("SECOND-PROMPT-BBB"));
+        app.streaming_text = "streaming two".into();
+        let t = text(&app);
+        assert!(t.contains("SECOND-PROMPT-BBB") && !t.contains("FIRST-PROMPT-AAA"), "the live turn shows a stale prompt:\n{t}");
+        // The real /clear path (bumps the epoch, drops the caches).
+        app.is_streaming = false;
+        assert!(app.intercept_slash_command("clear"));
+        app.messages.push(Message::user("THIRD-PROMPT-CCC"));
+        app.is_streaming = true;
+        app.streaming_text = "streaming three".into();
+        let t = text(&app);
+        assert!(t.contains("THIRD-PROMPT-CCC") && !t.contains("SECOND-PROMPT-BBB"), "{t}");
+        assert_eq!(app.messages_epoch, 1);
+    }
+
+    /// A rewind truncates to an earlier length; the turn streamed next sits
+    /// at the same address and length as the one before.
+    #[test]
+    fn a_rewound_list_never_shows_the_rewound_turn() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.messages.push(Message::user("kept question"));
+        app.messages.push(Message::assistant("kept answer"));
+        app.messages.push(Message::user("REWOUND-PROMPT"));
+        app.messages.push(Message::assistant("REWOUND-ANSWER"));
+        app.messages.push(Message::user("follow-up"));
+        app.is_streaming = true;
+        app.streaming_text = "live".into();
+        reset_render_caches();
+        assert!(text(&app).contains("REWOUND-PROMPT"));
+        // Rewind to message 2 (the keys path truncates and calls
+        // messages_replaced), then a new prompt streams at length 3.
+        app.messages.truncate(2);
+        app.messages_replaced();
+        app.messages.push(Message::user("NEW-PROMPT-AFTER-REWIND"));
+        let t = text(&app);
+        assert!(t.contains("NEW-PROMPT-AFTER-REWIND") && !t.contains("REWOUND-PROMPT"), "{t}");
+        // Without the epoch bump, a truncate-and-push is still told apart.
+        app.messages.truncate(2);
+        app.messages.push(Message::user("ANOTHER-PROMPT"));
+        let t = text(&app);
+        assert!(t.contains("ANOTHER-PROMPT") && !t.contains("NEW-PROMPT-AFTER-REWIND"), "{t}");
+        let full = build_all_items(&app, 100);
+        assert_eq!(render_message_items(&app, 100).len(), full.len());
+    }
+
+    /// Compaction (and session switch/resume) replace the list.
+    #[test]
+    fn a_replaced_list_never_shows_the_old_turns() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.messages.push(Message::user("OLD-SESSION-PROMPT"));
+        app.messages.push(Message::assistant("old reply"));
+        app.messages.push(Message::user("old live"));
+        app.is_streaming = true;
+        app.streaming_text = "live".into();
+        reset_render_caches();
+        assert!(text(&app).contains("OLD-SESSION-PROMPT"));
+        let epoch = app.messages_epoch;
+        app.replace_messages(vec![
+            Message::user("COMPACTED-SUMMARY"),
+            Message::assistant("summary reply"),
+            Message::user("new live"),
+        ]);
+        assert_eq!(app.messages_epoch, epoch + 1);
+        let t = text(&app);
+        assert!(t.contains("COMPACTED-SUMMARY") && !t.contains("OLD-SESSION-PROMPT"), "{t}");
     }
 }

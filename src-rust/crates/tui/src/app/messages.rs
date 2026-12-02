@@ -57,6 +57,7 @@ impl App {
         // Harness notes sent to the model are not part of the visible transcript.
         messages.retain(|m| !is_turn_aborted_marker(m));
         self.messages = messages;
+        self.messages_replaced();
         self.sync_turn_metadata_to_messages();
         self.invalidate_transcript();
     }
@@ -108,6 +109,16 @@ impl App {
             self.new_messages_while_scrolled =
                 self.new_messages_while_scrolled.saturating_add(1);
         }
+    }
+
+    /// The message list was cleared, truncated or replaced: bump
+    /// [`App::messages_epoch`] and drop the transcript render caches (keyed
+    /// by the list's address and length, which a cleared or reused buffer
+    /// can repeat).
+    pub fn messages_replaced(&mut self) {
+        self.messages_epoch = self.messages_epoch.wrapping_add(1);
+        crate::render::clear_message_caches();
+        self.invalidate_transcript();
     }
 
     pub fn invalidate_transcript(&self) {
