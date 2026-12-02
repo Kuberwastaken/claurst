@@ -242,17 +242,20 @@ impl AgentRun {
         cost_tracker: Arc<CostTracker>,
     ) -> Self {
         let id = spec.id.clone();
+        // Register first so a bus subscriber reacting to Started finds the
+        // entry in the registry.
+        let started = AgentEventKind::Started {
+            name: spec.name.clone(),
+            kind: spec.kind,
+            parent_id: spec.parent_id.clone(),
+            team_id: spec.team_id.clone(),
+            model: spec.model.clone(),
+        };
+        registry.register(spec, cost_tracker.clone());
         publish_agent_event(AgentEvent {
             agent_id: id.clone(),
-            kind: AgentEventKind::Started {
-                name: spec.name.clone(),
-                kind: spec.kind,
-                parent_id: spec.parent_id.clone(),
-                team_id: spec.team_id.clone(),
-                model: spec.model.clone(),
-            },
+            kind: started,
         });
-        registry.register(spec, cost_tracker.clone());
         let (event_tx, rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let forwarder = tokio::spawn(forward_events(registry.clone(), id.clone(), rx, stop_rx));
