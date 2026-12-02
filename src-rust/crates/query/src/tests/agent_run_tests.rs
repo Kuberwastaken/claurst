@@ -1532,3 +1532,60 @@ async fn a_message_during_setup_is_queued_for_the_starting_run() {
     drop(start);
     assert!(!session.is_running(), "a start dropped before running ends the run");
 }
+
+/// Final wave I2: an agent moved to the background with Ctrl+B survives Esc
+/// on the main turn (the parent's cancel); before the move, the parent's
+/// cancel still stops a sync agent; a `run_in_background` agent keeps the
+/// stock #218 behaviour and stops with the turn that started it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_moved_with_ctrl_b_survives_esc_on_the_main_turn() {
+    let (address, bodies) = serve_recorded(vec![Step::Hang]).await;
+    let ctx = context_for(address);
+    let main_turn = ctx.cancel_token.clone();
+    let bg_ctx = ctx.clone();
+    let task = tokio::spawn(async move {
+        crate::agent_tool::AgentTool
+            .execute(agent_input("fw ctrl-b esc", false), &ctx)
+            .await
+    });
+    wait_requests(&bodies, 1).await;
+    // A background agent started from the same turn.
+    let bg_id = start_background(&bg_ctx, "fw bg same turn").await;
+    wait_requests(&bodies, 2).await;
+    let jobs = claurst_core::foreground_jobs::global_foreground_jobs();
+    for _ in 0..200 {
+        if !jobs.background_where(|label| label == "agent: fw ctrl-b esc").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let result = tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    // Esc on the main turn.
+    main_turn.cancel();
+    let stock = wait_for("fw bg same turn", |e| e.status.is_terminal()).await;
+    assert_eq!(stock.status, AgentStatus::Stopped, "run_in_background: stock #218, stops with its turn");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let moved = entry_named("fw ctrl-b esc").unwrap();
+    assert_eq!(moved.status, AgentStatus::Running, "the agent moved with Ctrl+B keeps running");
+    assert!(global_agent_registry().cancel(&moved.id), "x still stops it");
+    wait_for("fw ctrl-b esc", |e| e.status.is_terminal()).await;
+    let _ = bg_id;
+
+    // Not moved: the parent's cancel stops a sync agent (through the link).
+    let (address, bodies) = serve_recorded(vec![Step::Hang]).await;
+    let ctx = context_for(address);
+    let main_turn = ctx.cancel_token.clone();
+    let sync = tokio::spawn(async move {
+        scope_agent(
+            "fw-parent".to_string(),
+            crate::agent_tool::AgentTool.execute(agent_input("fw sync linked", false), &ctx),
+        )
+        .await
+    });
+    wait_requests(&bodies, 1).await;
+    main_turn.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap().unwrap();
+    assert!(result.is_error && result.content.contains("cancelled"), "{}", result.content);
+    assert_eq!(entry_named("fw sync linked").unwrap().status, AgentStatus::Stopped);
+}

@@ -243,6 +243,52 @@ pub(crate) async fn wait_for_executor_slot(
     Some(Some(permit))
 }
 
+/// The link from the parent turn's cancel token to a sync sub-agent's own
+/// (root) token. While the agent is sync, the parent's cancel (Esc on the
+/// main turn, a parent agent stopped) reaches it through a small bridge
+/// task. When the user moves the agent to the background (Ctrl+B) the link
+/// is cut, so the agent survives the turn that started it, like a Bash
+/// command moved the same way. Dropped without being cut (the agent's call
+/// ended, or its future was dropped), it stops the bridge, cancelling the
+/// agent first when the parent was cancelled (so agents it started stop too).
+pub(crate) struct ParentCancelLink {
+    parent: CancellationToken,
+    child: CancellationToken,
+    bridge: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ParentCancelLink {
+    pub(crate) fn new(parent: CancellationToken, child: CancellationToken) -> Self {
+        let (p, c) = (parent.clone(), child.clone());
+        let bridge = tokio::spawn(async move {
+            tokio::select! {
+                _ = p.cancelled() => c.cancel(),
+                _ = c.cancelled() => {}
+            }
+        });
+        Self { parent, child, bridge: Some(bridge) }
+    }
+
+    /// Cut the link (Ctrl+B): the parent's cancel no longer reaches the
+    /// agent.
+    pub(crate) fn detach(mut self) {
+        if let Some(bridge) = self.bridge.take() {
+            bridge.abort();
+        }
+    }
+}
+
+impl Drop for ParentCancelLink {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.bridge.take() {
+            bridge.abort();
+            if self.parent.is_cancelled() {
+                self.child.cancel();
+            }
+        }
+    }
+}
+
 /// A sub-agent's turn cap: the model's explicit `max_turns` > the managed
 /// config's `executor_max_turns` > the default, unlimited (a sub-agent ends
 /// when its task is done or it is stopped, like the main session).
@@ -384,11 +430,21 @@ impl Tool for AgentTool {
             Some(session.transcript().clone()),
         );
         session.attach();
-        // The agent's stop token: a CHILD of the parent's token, so a parent
-        // cancel propagates into the sub-agent (issue #218) while the
-        // registry (x, TaskStop, monitor cancel) can stop this agent alone.
-        // Attached at once, so the agent can be stopped even during setup.
-        let cancel = ctx.cancel_token.child_token();
+        // The agent's stop token, attached at once, so the agent can be
+        // stopped (x, TaskStop, monitor cancel) even during setup.
+        // - Background agents: a CHILD of the parent's token, as in stock
+        //   (issue #218): a cancel of the turn that started them (Esc)
+        //   stops them too.
+        // - Sync agents: their own root token, linked to the parent's while
+        //   they are sync (`ParentCancelLink`), so Esc still stops them, but
+        //   an agent moved to the background with Ctrl+B survives the turn.
+        let (cancel, parent_link) = if params.run_in_background {
+            (ctx.cancel_token.child_token(), None)
+        } else {
+            let own = CancellationToken::new();
+            let link = ParentCancelLink::new(ctx.cancel_token.clone(), own.clone());
+            (own, Some(link))
+        };
         run.set_cancel_token(cancel.clone());
         // Managed-agents mode: at most max_concurrent_executors run at once
         // (this run and any resume of it wait for a slot).
@@ -688,6 +744,11 @@ impl Tool for AgentTool {
                     outcome = &mut body => outcome,
                     _ = guard.backgrounded() => {
                         drop(guard);
+                        // Background from now on: the main turn's Esc no
+                        // longer reaches it.
+                        if let Some(link) = parent_link {
+                            link.detach();
+                        }
                         return move_agent_to_background(
                             agent_id,
                             params.description,
