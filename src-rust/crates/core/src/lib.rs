@@ -6556,6 +6556,7 @@ pub mod bash_classifier;
 pub mod codex_oauth;
 pub mod context_collapse;
 pub mod effort;
+pub mod foreground_jobs;
 pub mod feature_gates;
 pub mod import_config;
 pub mod keybindings;
