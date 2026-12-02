@@ -15,12 +15,12 @@
 //!
 //! Keys: Down from an empty prompt focuses the panel, Up/Down move, Up on the
 //! first row or Esc returns to the prompt, typing returns to the prompt with
-//! the keystroke. Enter (open transcript) and `x` (stop) report that they
-//! arrive in a later phase.
+//! the keystroke. Enter opens the selected agent's live view (see
+//! `agent_view.rs`); `x` stops a running agent (and the agents it started)
+//! or dismisses a finished row.
 
 use crate::agents_view::{AgentInfo, AgentRole, AgentStatus as MenuAgentStatus};
 use crate::app::App;
-use crate::notifications::NotificationKind;
 use chrono::{DateTime, Duration, Utc};
 use claurst_core::agent_registry::{
     global_agent_registry, AgentActivity, AgentEntry, AgentKind, AgentRegistry,
@@ -44,15 +44,6 @@ pub const TASKS_HINT: &str = "/tasks to see agents";
 
 /// How long [`TASKS_HINT`] stays in the footer.
 pub const TASKS_HINT_DURATION: Duration = Duration::seconds(30);
-
-/// Status shown for Enter on a row until the transcript view exists.
-pub const OPEN_TRANSCRIPT_MSG: &str = "Open agent transcript: available in phase 2";
-
-/// Status shown for `x` on a row until stopping agents exists.
-pub const STOP_AGENT_MSG: &str = "Stop agent: available in phase 2";
-
-/// How long those status messages stay up.
-const STATUS_SECS: u64 = 4;
 
 /// Longest name / activity / team text before it is cut with an ellipsis.
 const NAME_MAX_CHARS: usize = 40;
@@ -604,19 +595,14 @@ impl App {
                 true
             }
             KeyCode::Enter => {
-                self.push_notification(
-                    NotificationKind::Info,
-                    OPEN_TRANSCRIPT_MSG.to_string(),
-                    Some(STATUS_SECS),
-                );
+                // Opening blurs the panel; without a session it stays.
+                let id = rows[current].entry.id.clone();
+                self.open_agent_view(&id);
                 true
             }
             KeyCode::Char('x') => {
-                self.push_notification(
-                    NotificationKind::Info,
-                    STOP_AGENT_MSG.to_string(),
-                    Some(STATUS_SECS),
-                );
+                let id = rows[current].entry.id.clone();
+                self.stop_or_dismiss_agent(&id);
                 true
             }
             KeyCode::Char(_)
@@ -643,6 +629,7 @@ impl App {
     pub fn tick_agents_panel(&mut self) {
         let now = Utc::now();
         self.agents_panel.tick(now);
+        self.tick_agent_view();
         // A dialog opened over a focused panel takes the keyboard; the
         // panel does not grab it back when the dialog closes.
         if self.agents_panel.focused && self.any_modal_open() {
@@ -969,9 +956,18 @@ mod tests {
 
         app.handle_key_event(key(KeyCode::Down));
         app.handle_key_event(key(KeyCode::Enter));
-        assert_eq!(app.notifications.current().unwrap().message, OPEN_TRANSCRIPT_MSG);
+        assert_eq!(
+            app.notifications.current().unwrap().message,
+            "This agent has no live transcript.",
+            "an entry without a session cannot be opened"
+        );
+        assert!(app.agent_view.is_none());
         app.handle_key_event(key(KeyCode::Char('x')));
-        assert_eq!(app.notifications.current().unwrap().message, STOP_AGENT_MSG);
+        assert_eq!(
+            app.notifications.current().unwrap().message,
+            "agent a cannot be stopped from here.",
+            "no cancel token attached"
+        );
         assert!(app.agents_panel.focused, "Enter and x keep focus");
         assert!(app.prompt_input.text.is_empty(), "x was not typed into the prompt");
 

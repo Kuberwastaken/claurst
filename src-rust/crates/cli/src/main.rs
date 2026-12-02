@@ -2695,8 +2695,11 @@ async fn run_interactive(
 
                     // Enter => submit input (but NOT when ANY dialog/overlay is open —
                     // dialogs handle their own Enter in handle_key_event).
-                    // A focused agent panel takes Enter (open agent) too.
-                    let any_dialog_open = app.any_modal_open() || app.agents_panel.focused;
+                    // A focused agent panel takes Enter (open agent) too, and
+                    // an open agent view takes it to message that agent.
+                    let any_dialog_open = app.any_modal_open()
+                        || app.agents_panel.focused
+                        || app.agent_view_owns_enter();
                     // Only a bare Enter submits/queues. A *modified* Enter
                     // (Shift/Alt/Ctrl+Enter) means "insert a newline" and must
                     // fall through to app.handle_key_event below, which inserts

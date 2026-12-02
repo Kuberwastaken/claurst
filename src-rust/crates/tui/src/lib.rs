@@ -126,6 +126,8 @@ pub mod transcript_turn;
 pub mod agents_view;
 /// Live agent panel under the prompt input.
 pub mod agents_panel;
+/// Live view of one sub-agent (transcript, messaging, interrupt).
+pub mod agent_view;
 /// Stats dialog with token usage and cost charts.
 pub mod stats_dialog;
 /// MCP server management UI.

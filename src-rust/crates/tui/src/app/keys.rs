@@ -1129,6 +1129,13 @@ impl App {
             return false;
         }
 
+        // Live agent view: Enter / Ctrl+Enter message the agent, Esc
+        // interrupts its turn (never the main session's) or leaves, Left on
+        // an empty prompt leaves (see agent_view.rs).
+        if self.handle_agent_view_key(key) {
+            return false;
+        }
+
         // Notification dismiss
         if key.code == KeyCode::Esc && !self.notifications.is_empty() {
             self.notifications.dismiss_current();
@@ -2144,6 +2151,11 @@ impl App {
             // Idle Esc keeps its other meanings (vim, transcript focus). There
             // is no backtrack picker, so Esc-Esc on an idle prompt does nothing.
             "cancelTurn" => self.turn_running(),
+            // Ctrl+B only means something while the main turn waits on a
+            // foreground agent or command.
+            "runInBackground" => {
+                claurst_core::foreground_jobs::global_foreground_jobs().is_busy()
+            }
             // Entering kb selection needs rendered transcript content to
             // select in; keep the key's ordinary meaning when the pane is
             // empty (welcome screen) or a turn is streaming. The selectable
@@ -2162,6 +2174,14 @@ impl App {
         match action {
             "cancelTurn" => {
                 self.interrupt_turn();
+                false
+            }
+            "stopAllAgents" => {
+                self.stop_all_agents_chord(std::time::Instant::now());
+                false
+            }
+            "runInBackground" => {
+                self.move_foreground_to_background();
                 false
             }
             "interrupt" => {

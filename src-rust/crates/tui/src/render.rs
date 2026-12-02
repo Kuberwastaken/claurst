@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use crate::agents_view::render_agents_menu;
-use crate::app::{App, ContextMenuKind, SystemAnnotation, SystemMessageStyle, ToolStatus};
+use crate::app::{App, ContextMenuKind, SystemAnnotation, SystemMessageStyle, ToolStatus, ToolUseBlock};
 use crate::ask_user_dialog::render_ask_user_dialog;
 use crate::bypass_permissions_dialog::render_bypass_permissions_dialog;
 use crate::context_viz::render_context_viz;
@@ -47,7 +47,7 @@ use crate::settings_screen::render_settings_screen;
 use crate::stats_dialog::render_stats_dialog;
 use crate::tasks_overlay::render_tasks_overlay;
 use crate::theme_screen::render_theme_screen;
-use crate::transcript_turn::{build_transcript_turns, TranscriptTurn};
+use crate::transcript_turn::{build_view_turns, ConversationView, TranscriptTurn};
 use crate::virtual_list::{VirtualItem, VirtualList};
 use crate::voice_mode_notice::render_voice_mode_notice;
 use claurst_core::constants::APP_VERSION;
@@ -1277,6 +1277,12 @@ fn render_context_menu(frame: &mut Frame, app: &App) {
 // -----------------------------------------------------------------------
 
 fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
+    // An open agent view replaces the main conversation in this pane.
+    if let Some(view) = app.agent_view.as_ref() {
+        render_agent_transcript(frame, app, view, area);
+        return;
+    }
+
     // Reserve space at the top for plugin hint banners
     let hint_height = if app.plugin_hints.iter().any(|h| h.is_visible()) {
         3u16
@@ -1340,7 +1346,20 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
     app.last_msg_area.set(msg_area);
 
     let lines = render_message_items(app, msg_area.width);
+    render_transcript_lines(frame, app, msg_area, lines, true);
+}
 
+/// Draw transcript `lines` into `msg_area` with the pane's scrolling,
+/// search highlight, keyboard selection, scrollbar and new-message
+/// indicator. `track_messages` maps screen rows to main-session messages
+/// (for the message context menu); an agent's view does not.
+fn render_transcript_lines(
+    frame: &mut Frame,
+    app: &App,
+    msg_area: Rect,
+    lines: Vec<RenderedLineItem>,
+    track_messages: bool,
+) {
     // Highlight search matches in transcript when global search is active
     let lines = if app.global_search.visible && !app.global_search.query.is_empty() {
         let query_lc = app.global_search.query.to_lowercase();
@@ -1405,7 +1424,7 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
         let screen_row = msg_area
             .y
             .saturating_add((idx.saturating_sub(scroll)) as u16);
-        if let Some(message_index) = item.message_index {
+        if let Some(message_index) = item.message_index.filter(|_| track_messages) {
             visible_rows.insert(screen_row, message_index);
         }
         if let Some(hash) = item.thinking_hash {
@@ -1517,6 +1536,149 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
         )]);
         frame.render_widget(Paragraph::new(vec![ind_line]), ind_area);
     }
+}
+
+/// The open agent view: the agent's conversation (from its transcript
+/// store) drawn by the same transcript renderer as the main session, with a
+/// header line and its undelivered messages in grey at the end.
+fn render_agent_transcript(
+    frame: &mut Frame,
+    app: &App,
+    view: &crate::agent_view::AgentViewState,
+    area: Rect,
+) {
+    app.footer_right_column_area.set(Rect::default());
+    app.last_msg_area.set(area);
+    let items = agent_transcript_items(app, view, area.width);
+    render_transcript_lines(frame, app, area, items, false);
+}
+
+/// Lines of the agent view (see [`render_agent_transcript`]).
+fn agent_transcript_items(
+    app: &App,
+    view: &crate::agent_view::AgentViewState,
+    width: u16,
+) -> Vec<RenderedLineItem> {
+    use claurst_query::{NoteKind, ToolCallStatus};
+    let entry = app.agents_panel.registry().get(&view.agent_id);
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut items = Vec::new();
+
+    // Header: whose conversation this is and how it stands.
+    let name = crate::agents_panel::one_line(&view.name);
+    let state_text = match &entry {
+        Some(e) if e.status.is_terminal() => e.status.to_string(),
+        Some(e) => format!("{} \u{00b7} {}", e.status.label(), e.activity),
+        None => "no longer listed".to_string(),
+    };
+    push_rendered_items(
+        &mut items,
+        vec![Line::from(vec![
+            Span::styled("  agent ", dim),
+            Span::styled(
+                name,
+                Style::default().fg(app.accent_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {}", crate::agents_panel::one_line(&state_text)), dim),
+            Span::styled(
+                "   esc interrupts its turn \u{00b7} esc / \u{2190} goes back",
+                dim,
+            ),
+        ])],
+        None,
+        false,
+    );
+
+    let transcript = view.session.transcript().clone();
+    let state = transcript.lock();
+    if state.dropped_turns > 0 {
+        push_rendered_items(
+            &mut items,
+            vec![Line::from(Span::styled(
+                format!(
+                    "  \u{2026} {} earlier turn{} not kept",
+                    state.dropped_turns,
+                    if state.dropped_turns == 1 { "" } else { "s" }
+                ),
+                dim,
+            ))],
+            None,
+            false,
+        );
+    }
+    push_blank_item(&mut items);
+    let tool_blocks: Vec<ToolUseBlock> = state
+        .tool_calls
+        .iter()
+        .map(|call| ToolUseBlock {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            turn_index: state.kept_turn_index(call),
+            status: match call.status {
+                ToolCallStatus::Running => ToolStatus::Running,
+                ToolCallStatus::Done => ToolStatus::Done,
+                ToolCallStatus::Error => ToolStatus::Error,
+            },
+            output_preview: call.output_preview.clone(),
+            input_json: call.input_json.clone(),
+        })
+        .collect();
+    let annotations: Vec<SystemAnnotation> = state
+        .notes
+        .iter()
+        .map(|note| SystemAnnotation {
+            after_index: note.after_index,
+            text: note.text.clone(),
+            style: match note.kind {
+                NoteKind::Info => SystemMessageStyle::Info,
+                NoteKind::Warning | NoteKind::Error => SystemMessageStyle::Warning,
+            },
+        })
+        .collect();
+    let conversation = ConversationView {
+        messages: &state.messages,
+        tool_use_blocks: &tool_blocks,
+        streaming_text: &state.streaming_text,
+        streaming_thinking: &state.streaming_thinking,
+        is_streaming: state.running,
+        turn_metadata: &[],
+        system_annotations: &annotations,
+    };
+    items.extend(build_view_items(app, &conversation, width));
+    if let Some(status) = state.status.as_deref().filter(|_| state.running) {
+        push_rendered_items(
+            &mut items,
+            vec![Line::from(Span::styled(
+                format!("  {}", crate::agents_panel::one_line(status)),
+                dim,
+            ))],
+            None,
+            false,
+        );
+    }
+    drop(state);
+
+    // Messages typed to the agent and not delivered yet: grey, in order.
+    let pending = view.session.pending_messages();
+    if !pending.is_empty() {
+        let grey = Style::default().fg(Color::DarkGray);
+        let lines: Vec<Line<'static>> = pending
+            .iter()
+            .map(|text| {
+                Line::from(vec![
+                    Span::styled("  \u{276f} ", grey),
+                    Span::styled(crate::agents_panel::one_line(text), grey),
+                    Span::styled(
+                        "  (queued: delivered after its current tool calls)",
+                        grey.add_modifier(Modifier::DIM),
+                    ),
+                ])
+            })
+            .collect();
+        push_rendered_items(&mut items, lines, None, false);
+        push_blank_item(&mut items);
+    }
+    items
 }
 
 fn push_rendered_items(
@@ -1704,6 +1866,7 @@ fn append_turn_items(
 #[allow(clippy::too_many_arguments)]
 fn build_message_items_range(
     app: &App,
+    view: &ConversationView<'_>,
     width: u16,
     ctx: &RenderContext,
     turn_map: &std::collections::HashMap<usize, &TranscriptTurn<'_>>,
@@ -1714,7 +1877,7 @@ fn build_message_items_range(
 ) {
     let mut index = start;
     while index < end {
-        for ann in app
+        for ann in view
             .system_annotations
             .iter()
             .filter(|ann| ann.after_index == index)
@@ -1724,7 +1887,7 @@ fn build_message_items_range(
             push_rendered_items(items, lines, None, false);
         }
 
-        let message = &app.messages[index];
+        let message = &view.messages[index];
         if message.role == Role::User {
             if let Some(&turn) = turn_map.get(&index) {
                 append_turn_items(items, turn, ctx, app.frame_count, app.accent_color);
@@ -1740,7 +1903,7 @@ fn build_message_items_range(
     }
 
     if emit_end_annotations {
-        for ann in app
+        for ann in view
             .system_annotations
             .iter()
             .filter(|ann| ann.after_index == end)
@@ -1756,9 +1919,21 @@ fn build_message_items_range(
 /// non-streaming path, the streaming fallback, and as the correctness reference
 /// in tests.
 fn build_all_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
+    let mut items = Vec::new();
+    // Prepend the compact welcome banner as ordinary scrollable content so it
+    // scrolls away with the conversation instead of sitting in a fixed header
+    // (issue #310).
+    push_rendered_items(&mut items, welcome_banner_lines(app, width), None, false);
+    items.extend(build_view_items(app, &ConversationView::of_app(app), width));
+    items
+}
+
+/// The transcript items of any conversation (the main session's or a
+/// sub-agent's), built from scratch: no welcome banner, no caching.
+fn build_view_items(app: &App, view: &ConversationView<'_>, width: u16) -> Vec<RenderedLineItem> {
     // Build `tool_names` and the render context ONCE per rebuild and lend them
     // to every message renderer (issue #222).
-    let tool_names = build_tool_names(&app.messages);
+    let tool_names = build_tool_names(view.messages);
     let ctx = RenderContext {
         width,
         highlight: true,
@@ -1766,22 +1941,18 @@ fn build_all_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
         tool_names: &tool_names,
         expanded_thinking: &app.thinking_expanded,
     };
-    let turns = build_transcript_turns(app);
+    let turns = build_view_turns(view);
     let mut turn_map = std::collections::HashMap::new();
     for turn in &turns {
         turn_map.insert(turn.user_index, turn);
     }
 
-    let total = app.messages.len();
+    let total = view.messages.len();
     let mut items = Vec::new();
-    // Prepend the compact welcome banner as ordinary scrollable content so it
-    // scrolls away with the conversation instead of sitting in a fixed header
-    // (issue #310).
-    push_rendered_items(&mut items, welcome_banner_lines(app, width), None, false);
-    build_message_items_range(app, width, &ctx, &turn_map, 0, total, true, &mut items);
+    build_message_items_range(app, view, width, &ctx, &turn_map, 0, total, true, &mut items);
 
-    if total == 0 && !app.tool_use_blocks.is_empty() {
-        for block in &app.tool_use_blocks {
+    if total == 0 && !view.tool_use_blocks.is_empty() {
+        for block in view.tool_use_blocks {
             let mut lines = Vec::new();
             render_tool_block_lines(&mut lines, block, app.frame_count);
             push_rendered_items(&mut items, lines, None, false);
@@ -1848,6 +2019,7 @@ fn render_message_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
 /// at a turn boundary, `prefix ++ tail` is identical to `build_all_items` — no
 /// ghosting, no missing content.
 fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
+    let view = ConversationView::of_app(app);
     let tool_names = build_tool_names(&app.messages);
     let ctx = RenderContext {
         width,
@@ -1856,7 +2028,7 @@ fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
         tool_names: &tool_names,
         expanded_thinking: &app.thinking_expanded,
     };
-    let turns = build_transcript_turns(app);
+    let turns = build_view_turns(&view);
 
     // The live tail is the last turn; its user index is the prefix boundary.
     // Without a turn (e.g. tool-blocks-only welcome state) there is no stable
@@ -1901,6 +2073,7 @@ fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
         let mut prefix = Vec::new();
         build_message_items_range(
             app,
+            &view,
             width,
             &ctx,
             &turn_map,
@@ -1927,7 +2100,7 @@ fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
 
     // Live tail: the actively-streaming turn, rebuilt fresh every frame.
     build_message_items_range(
-        app, width, &ctx, &turn_map, split_idx, total, true, &mut items,
+        app, &view, width, &ctx, &turn_map, split_idx, total, true, &mut items,
     );
     items
 }
@@ -2579,11 +2752,39 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Min(1),
-                Constraint::Length(status_area.width.min(50)),
+                // No right-hand hint in an agent's view: its title line
+                // carries the keys.
+                Constraint::Length(if app.agent_view.is_some() {
+                    0
+                } else {
+                    status_area.width.min(50)
+                }),
             ])
             .split(status_area);
 
-        let left_line = if app.has_credentials {
+        let left_line = if let Some(view) = app.agent_view.as_ref() {
+            // The prompt addresses the viewed agent: "to: <agent name>".
+            let status = app
+                .agents_panel
+                .registry()
+                .get(&view.agent_id)
+                .map(|e| e.status.label().to_string())
+                .unwrap_or_else(|| "not listed".to_string());
+            Line::from(vec![
+                Span::styled(
+                    format!(" to: {} ", crate::agents_panel::one_line(&view.name)),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(pink)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {status}"), Style::default().fg(dim)),
+                Span::styled(
+                    " \u{00b7} enter sends \u{00b7} ctrl+enter sends now \u{00b7} esc interrupts / back",
+                    Style::default().fg(dim),
+                ),
+            ])
+        } else if app.has_credentials {
             let (provider, model_short) =
                 if let Some((provider, model)) = app.model_name.split_once('/') {
                     (provider.to_string(), model.to_string())
@@ -2634,7 +2835,9 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         // and friends — surfacing them again here is redundant clutter. It is
         // also suppressed once the prompt has text, so the hint doesn't compete
         // with what the user is typing (matches the footer contract).
-        let right_hint = if app.has_credentials && app.prompt_input.text.is_empty() {
+        let right_hint = if app.agent_view.is_some() {
+            Line::from(Vec::<Span>::new())
+        } else if app.has_credentials && app.prompt_input.text.is_empty() {
             Line::from(vec![Span::styled("? shortcuts", Style::default().fg(dim))])
         } else if app.prompt_input.has_expandable_paste_ref() {
             // A [Pasted text #N ...] placeholder is in the buffer — tell the
@@ -2671,7 +2874,9 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
         input_area,
         frame.buffer_mut(),
         focused,
-        if app.is_streaming {
+        // In an agent's view the prompt addresses that agent, whatever the
+        // main session is doing.
+        if app.is_streaming && app.agent_view.is_none() {
             InputMode::Readonly
         } else if app.plan_mode {
             InputMode::Plan

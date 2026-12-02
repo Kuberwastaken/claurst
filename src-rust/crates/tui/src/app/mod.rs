@@ -194,6 +194,12 @@ pub struct App {
     pub agent_mode_changed: bool,
     /// Live agent panel under the prompt (rows come from the agent registry).
     pub agents_panel: crate::agents_panel::AgentsPanelState,
+    /// Live view of one sub-agent (Enter on its panel row): replaces the
+    /// conversation pane while open; the prompt then addresses that agent.
+    pub agent_view: Option<crate::agent_view::AgentViewState>,
+    /// When Ctrl+X Ctrl+K was first pressed (a second press within 3 s
+    /// stops all background agents).
+    pub stop_all_armed_at: Option<std::time::Instant>,
     pub history_search: Option<HistorySearch>,
     pub keybindings: KeybindingResolver,
 
@@ -738,6 +744,8 @@ impl App {
             agent_mode_changed: false,
             accent_color: ACCENT_BUILD,
             agents_panel: crate::agents_panel::AgentsPanelState::new(),
+            agent_view: None,
+            stop_all_armed_at: None,
             history_search: None,
             keybindings: KeybindingResolver::new(&user_keybindings),
             cursor_pos: 0,
