@@ -507,6 +507,49 @@ class ListenTests(unittest.TestCase):
         httpd.server_close()
         self.assertTrue(where.startswith("http://127.0.0.1:"))
 
+    def test_a_user_map_needs_the_secret_or_a_root_only_socket(self):
+        """Residual pass FW-6: the web-user header is trusted only when only
+        the proxy can send requests."""
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        d = tempfile.mkdtemp()
+        users = os.path.join(d, "users.map")
+        with open(users, "w") as f:
+            f.write("alice %s\nboss *\n" % me)
+        os.chmod(users, 0o644)
+        real = server.os.geteuid
+        try:
+            server.os.geteuid = lambda: 1000 if real() == 0 else real()
+            # Not root, no secret: refused (anyone reaching the socket could
+            # claim to be "boss").
+            with self.assertRaises(SystemExit) as refused:
+                server.build_server(self.args(user_map=users, socket_mode="0660"), "tok")
+            self.assertIn("--auth-file", str(refused.exception))
+            # With the proxy's secret: fine.
+            httpd, _ = server.build_server(
+                self.args(user_map=users, auth_file=self.secret_file()), "tok")
+            httpd.server_close()
+            # As root (simulated): 0600 is fine; 0660 needs a dedicated group;
+            # other modes are refused.
+            server.os.geteuid = lambda: 0
+            httpd, _ = server.build_server(self.args(user_map=users, socket_mode="0600"), "tok")
+            httpd.server_close()
+            with self.assertRaises(SystemExit):
+                server.build_server(self.args(user_map=users, socket_mode="0660"), "tok")
+            with self.assertRaises(SystemExit) as shared:
+                server.build_server(self.args(user_map=users, socket_mode="0660", socket_group="users"), "tok")
+            self.assertIn("shared group", str(shared.exception))
+            with self.assertRaises(SystemExit):
+                server.build_server(self.args(user_map=users, socket_mode="0640"), "tok")
+            # A group that is someone's primary group is not dedicated.
+            primary = __import__("grp").getgrgid(pwd.getpwuid(os.getuid()).pw_gid).gr_name
+            if os.getuid() != 0 and primary not in server.SHARED_GROUPS:
+                with self.assertRaises(SystemExit) as not_dedicated:
+                    server.check_dedicated_group(primary)
+                self.assertIn("primary group", str(not_dedicated.exception))
+        finally:
+            server.os.geteuid = real
+
     def test_ipv6_loopback(self):
         try:
             httpd, where = server.build_server(self.args(port=0, host="::1", auth_file=self.secret_file()), "tok")

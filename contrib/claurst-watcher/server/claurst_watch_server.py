@@ -27,7 +27,10 @@ surface:
   X-Remote-User, set by the proxy from its login): each web user sees and
   stops only the processes of the unix user the map gives them; admin
   entries ("*") see all. A request without the header, or from a web user
-  not in the map, is refused.
+  not in the map, is refused. The header is only as trustworthy as the
+  clients that can connect, so a user map needs --auth-file (only the proxy
+  knows the secret), or a socket only root can reach: the server runs as
+  root and the socket is 0600, or 0660 with a dedicated --socket-group.
 - Log files are read only when they are regular files owned by the uid in
   their name (events-<uid>.jsonl), opened without following symlinks, and
   an event is attached only to a process of the user whose file holds it.
@@ -43,6 +46,7 @@ usage: claurst_watch_server.py [--socket PATH [--socket-mode 0660]]
 """
 import argparse
 import glob
+import grp
 import json
 import re
 import os
@@ -632,10 +636,63 @@ def read_secret(path):
     return secret
 
 
+# Groups shared by many accounts or services: never a "dedicated" socket
+# group for the user-map mode.
+SHARED_GROUPS = {"users", "www-data", "nginx", "http", "nogroup", "nobody", "staff",
+                 "wheel", "sudo", "adm", "admin", "daemon", "systemd-journal"}
+
+
+def check_dedicated_group(name):
+    """The gid of `name` when it is a group fit to guard a user-map socket:
+    it exists, is not a shared system group, and is nobody's primary group
+    except root's. SystemExit otherwise."""
+    try:
+        group = grp.getgrnam(name)
+    except KeyError:
+        raise SystemExit("refusing --socket-group %s: no such group" % name)
+    if name in SHARED_GROUPS:
+        raise SystemExit("refusing --socket-group %s: a shared group; create a dedicated one "
+                         "(e.g. claurstwatch) with only the proxy's user in it" % name)
+    primary = [p.pw_name for p in pwd.getpwall() if p.pw_gid == group.gr_gid and p.pw_uid != 0]
+    if primary:
+        raise SystemExit("refusing --socket-group %s: it is the primary group of %s; use a "
+                         "dedicated group" % (name, ", ".join(sorted(primary))))
+    return group.gr_gid
+
+
+def check_user_map_trust(args, secret):
+    """--user-map trusts the web-user header, so only the proxy may be able
+    to send requests: with --auth-file the secret proves it; without one
+    the socket must be reachable by root only (server running as root,
+    socket 0600, or 0660 with a dedicated --socket-group). Returns the
+    socket group's gid to apply, or None."""
+    if secret is not None:
+        return None
+    mode_bits = int(args.socket_mode, 8)
+    if args.port is not None:
+        raise SystemExit("refusing --user-map over TCP without --auth-file")
+    if os.geteuid() != 0:
+        raise SystemExit(
+            "refusing --user-map without --auth-file: anyone who can reach the socket could claim "
+            "any web user. Give --auth-file (the proxy sends the secret in X-Watcher-Auth), or run "
+            "the server as root with --socket-mode 0600 (or 0660 and a dedicated --socket-group)")
+    if mode_bits == 0o600:
+        return None
+    if mode_bits == 0o660:
+        name = getattr(args, "socket_group", None)
+        if not name:
+            raise SystemExit("refusing --user-map with --socket-mode 0660 and no --socket-group: "
+                             "the socket's group must be a dedicated one")
+        return check_dedicated_group(name)
+    raise SystemExit("refusing --user-map with --socket-mode %s: use 0600, or 0660 with a "
+                     "dedicated --socket-group" % args.socket_mode)
+
+
 def build_server(args, token):
     """The listening server for the parsed `args` (see main)."""
     secret = read_secret(args.auth_file) if args.auth_file else None
     user_map = read_user_map(args.user_map) if getattr(args, "user_map", None) else None
+    map_gid = check_user_map_trust(args, secret) if user_map is not None else None
     user_header = getattr(args, "user_header", None) or "X-Remote-User"
     proxy_hosts = [h.lower() for h in args.proxy_host]
     extra_logs = [args.log] if args.log else []
@@ -667,6 +724,16 @@ def build_server(args, token):
             args.allow_other_users, extra_logs, user_map, user_header))
     finally:
         os.umask(old_umask)
+    group = getattr(args, "socket_group", None)
+    gid = map_gid
+    if gid is None and group:
+        try:
+            gid = grp.getgrnam(group).gr_gid
+        except KeyError:
+            server.server_close()
+            raise SystemExit("refusing --socket-group %s: no such group" % group)
+    if gid is not None:
+        os.chown(path, -1, gid)
     os.chmod(path, int(args.socket_mode, 8))
     return server, "unix:%s (mode %s)" % (path, args.socket_mode)
 
@@ -691,6 +758,9 @@ def main(argv=None):
     ap.add_argument("--user-map", default=None,
                     help="file of 'web_user unix_user' lines ('web_user *' = admin): multi-user "
                          "mode, each web user sees and stops only their unix user's processes")
+    ap.add_argument("--socket-group", default=None,
+                    help="group to give the socket (with --socket-mode 0660); with --user-map and "
+                         "no --auth-file it must be a dedicated group")
     ap.add_argument("--user-header", default="X-Remote-User",
                     help="header the proxy puts the web login in (default %(default)s)")
     args = ap.parse_args(argv)

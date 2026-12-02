@@ -249,9 +249,10 @@ processes:
    admin   *
    ```
 
-2. Start the server with the map (it needs the right to signal the mapped
-   users' processes, so in this mode it runs as root or with
-   `CAP_KILL`):
+2. Start the server with the map. It needs the right to signal the mapped
+   users' processes, so in this mode it runs as root (or with `CAP_KILL`
+   and `--auth-file`; see below for why one of the two protections is
+   required):
 
    ```sh
    python3 …/claurst_watch_server.py --socket /run/claurst-watcher/watcher.sock \
@@ -275,9 +276,44 @@ processes:
    }
    ```
 
-A request without the header (a proxy that does not set it, or a client
-that reaches the socket directly) or from a login that is not in the map is
+A request without the header, or from a login that is not in the map, is
 refused with 403. Each user's events come only from their own log file.
+
+**The header is only safe if only the proxy can send requests.** A client
+that reaches the socket directly can set `X-Remote-User` itself, including
+to an admin login. The server therefore refuses to start with `--user-map`
+unless one of these holds:
+
+- **`--auth-file`** is given and nginx injects the secret
+  (`proxy_set_header X-Watcher-Auth "<the secret>";`): only the proxy knows
+  it, whoever can reach the socket.
+- **Only root can reach the socket:** the server runs as root and the
+  socket is `--socket-mode 0600`, or `0660` with a dedicated
+  `--socket-group`. A dedicated group is not a shared group (`users`,
+  `www-data`, ...) and is nobody's primary group; only the proxy's user
+  should be in it.
+
+**Recommended when the nginx worker runs as root** (`user root;` in
+`/etc/nginx/nginx.conf`), and multi-user mode needs root anyway to
+signal other users' processes. Run the server as root with a root-only
+socket, so no other account can reach it:
+
+```ini
+# /etc/systemd/system/claurst-watcher.service (several users)
+[Unit]
+Description=claurst watcher page
+[Service]
+User=root
+RuntimeDirectory=claurst-watcher
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 /path/to/contrib/claurst-watcher/server/claurst_watch_server.py --socket /run/claurst-watcher/watcher.sock --socket-mode 0600 --user-map /etc/claurst-watcher/users --log-dir /var/log/claurst-watch
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+```
+
+Adding `--auth-file` as well does no harm: it also protects the page if
+the socket's permissions are ever loosened.
 
 ## Remove
 
