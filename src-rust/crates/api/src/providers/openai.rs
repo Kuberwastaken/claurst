@@ -636,11 +636,12 @@ mod tests {
     use claurst_core::types::Message;
 
     /// Serve one streaming chat completion (`sse` is the response body) on a
-    /// loopback port; returns the base URL.
-    async fn serve_sse_once(sse: &'static str) -> String {
+    /// loopback port; returns the base URL and the request it received.
+    async fn serve_sse_once(sse: &'static str) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
@@ -661,6 +662,7 @@ mod tests {
                     .and_then(|v| v.trim().parse::<usize>().ok())
                     .unwrap_or(0);
                 if raw.len() >= end + 4 + length {
+                    let _ = request_tx.send(raw[end + 4..].to_vec());
                     break;
                 }
             }
@@ -669,7 +671,7 @@ mod tests {
             socket.write_all(sse.as_bytes()).await.unwrap();
             socket.shutdown().await.ok();
         });
-        format!("http://{address}")
+        (format!("http://{address}"), request_rx)
     }
 
     /// The final usage-only chunk (`"choices": []`, sent because the request
@@ -685,7 +687,7 @@ mod tests {
             "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n",
             "data: [DONE]\n\n",
         );
-        let base = serve_sse_once(SSE).await;
+        let (base, seen_request) = serve_sse_once(SSE).await;
         let provider = OpenAiProvider::new("test-key".to_string()).with_base_url(base);
         let request = ProviderRequest {
             model: "gpt-4o".to_string(),
@@ -723,6 +725,10 @@ mod tests {
             matches!(deltas.last(), Some((None, Some(_)))),
             "the usage-only delta carries no stop reason: {deltas:?}"
         );
+        // Review "cannot verify": the request itself asks for that chunk.
+        let body: Value = serde_json::from_slice(&seen_request.await.expect("request seen")).unwrap();
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["stream_options"]["include_usage"], json!(true), "{body}");
     }
 
     #[test]
