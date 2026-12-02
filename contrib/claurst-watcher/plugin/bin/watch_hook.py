@@ -14,13 +14,18 @@ else ~/.claurst/watcher/events-<uid>.jsonl: one file per user, so users never
 write to each other's files. It is rotated to <file>.1 when it passes
 $CLAURST_WATCH_MAX_BYTES (default 20 MB); only one's own file is rotated.
 
-Permissions: private by default (directory 0700, files 0600, existing files
-are fchmod'ed back to 0600, the rotated file too). With CLAURST_WATCH_SHARED=1
-(a shared directory, see the README) files are 0640, so the watcher's group
-can read them, and the directory is left as it is. Files are opened with
-O_NOFOLLOW and O_NONBLOCK, and anything but a regular file the user owns is
-skipped, so a planted symlink or FIFO can neither redirect nor block the
-hook.
+Permissions: private by default (files 0600, existing files are fchmod'ed
+back to 0600, the rotated file too; a directory the hook creates is 0700).
+With CLAURST_WATCH_SHARED=1 (a shared directory, see the README) files are
+0640, so the watcher's group can read them. The hook never changes the mode
+of a directory it did not create (an existing one, $HOME, a shared one).
+A log directory that is unsafe (private mode: not the user's own, or
+writable by others; shared mode: writable by everyone without the sticky
+bit) is not used: the hook warns on stderr and falls back to the private
+default ~/.claurst/watcher, or logs nothing when that is unsafe too. Files
+are opened with O_NOFOLLOW, O_NONBLOCK and O_NOCTTY, and anything but a
+regular file the user owns is skipped, so a planted symlink, FIFO or tty can
+neither redirect nor block the hook.
 """
 import json
 import os
@@ -40,13 +45,15 @@ def file_mode():
     return 0o640 if shared_mode() else 0o600
 
 
+def default_dir():
+    return os.path.join(os.path.expanduser("~"), ".claurst", "watcher")
+
+
 def log_path():
     explicit = os.environ.get("CLAURST_WATCH_LOG")
     if explicit:
         return explicit
-    directory = os.environ.get("CLAURST_WATCH_DIR") or os.path.join(
-        os.path.expanduser("~"), ".claurst", "watcher"
-    )
+    directory = os.environ.get("CLAURST_WATCH_DIR") or default_dir()
     return os.path.join(directory, "events-%d.jsonl" % os.getuid())
 
 
@@ -127,19 +134,71 @@ def event_record(payload, now, pid):
 
 
 OPEN_FLAGS = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
-              | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+              | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_CLOEXEC", 0))
+
+
+def unsafe_reason(directory, shared):
+    """Why `directory` must not hold the log (None when it is fine)."""
+    try:
+        st = os.stat(directory)
+    except OSError as e:
+        return "cannot stat it (%s)" % e.strerror
+    if not stat.S_ISDIR(st.st_mode):
+        return "not a directory"
+    open_to_all = st.st_mode & 0o002 and not st.st_mode & stat.S_ISVTX
+    if shared:
+        return "writable by everyone" if open_to_all else None
+    if st.st_uid != os.getuid():
+        return "owned by uid %d, not by this user" % st.st_uid
+    if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+        return "writable by group or others"
+    return None
 
 
 def ensure_dir(directory):
-    """Create the log directory; a private one (not shared mode) is kept at
-    0700 when it is ours."""
+    """Make sure `directory` exists and is safe for the log. Only a directory
+    created here gets a mode (0700, private mode); an existing one is never
+    changed. Returns False when it cannot be used."""
+    shared = shared_mode()
+    created = False
+    if not os.path.lexists(directory):
+        parent = os.path.dirname(os.path.abspath(directory))
+        os.makedirs(parent, exist_ok=True)
+        try:
+            os.mkdir(directory, 0o700)
+            created = True
+        except FileExistsError:
+            pass  # a concurrent hook made it
+    if created and not shared:
+        os.chmod(directory, 0o700)  # mkdir's mode is masked by the umask
+    return unsafe_reason(directory, shared) is None
+
+
+def warn(message):
+    try:
+        sys.stderr.write("claurst-watcher: %s\n" % message)
+    except Exception:
+        pass
+
+
+def usable_path(path):
+    """`path`, or the private default when its directory is unsafe (with a
+    warning); None when no safe place exists."""
+    directory = os.path.dirname(path) or "."
+    if ensure_dir(directory):
+        return path
+    why = unsafe_reason(directory, shared_mode())
+    fallback_dir = default_dir()
+    if os.path.abspath(directory) == os.path.abspath(fallback_dir):
+        warn("not logging: %s is unsafe (%s)" % (directory, why))
+        return None
+    warn("%s is unsafe (%s); logging to %s instead" % (directory, why, fallback_dir))
     if shared_mode():
-        os.makedirs(directory, exist_ok=True)
-        return
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    st = os.stat(directory)
-    if st.st_uid == os.getuid() and (st.st_mode & 0o777) != 0o700:
-        os.chmod(directory, 0o700)
+        os.environ["CLAURST_WATCH_SHARED"] = "0"  # the fallback is private
+    if ensure_dir(fallback_dir):
+        return os.path.join(fallback_dir, os.path.basename(path))
+    warn("not logging: %s is unsafe too (%s)" % (fallback_dir, unsafe_reason(fallback_dir, False)))
+    return None
 
 
 def open_log(path, mode):
@@ -157,8 +216,10 @@ def open_log(path, mode):
 
 
 def append(path, record, max_bytes):
+    path = usable_path(path)
+    if path is None:
+        return
     mode = file_mode()
-    ensure_dir(os.path.dirname(path) or ".")
     fd, st = open_log(path, mode)
     if fd is None:
         return

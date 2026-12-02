@@ -100,11 +100,44 @@ class HookTests(unittest.TestCase):
         self.assertEqual(mode(directory), 0o700)
         self.assertEqual(mode(log), 0o600)
         self.assertEqual([e["event"] for e in lines(log)], ["Stop"])
-        # An existing file that was too open is fchmod'ed back.
+        # An existing file that was too open is fchmod'ed back; an existing
+        # directory is never chmod'ed (only one the hook created), nor $HOME.
         os.chmod(log, 0o644)
         os.chmod(directory, 0o755)
+        os.chmod(home, 0o751)
         run_hook({"hook_event_name": "Stop"}, {"HOME": home})
-        self.assertEqual((mode(directory), mode(log)), (0o700, 0o600))
+        self.assertEqual((mode(directory), mode(log), mode(home)), (0o755, 0o600, 0o751))
+        self.assertEqual(len(lines(log)), 2)
+
+    def test_an_unsafe_log_directory_is_not_used_and_never_chmodded(self):
+        """Final wave R1: a log directory writable by others (or not the
+        user's) is left alone; the hook warns and falls back to the private
+        default, or logs nothing when that is unsafe too."""
+        home = os.path.join(self.dir, "home2")
+        os.makedirs(home)
+        open_dir = os.path.join(self.dir, "open")
+        os.makedirs(open_dir)
+        os.chmod(open_dir, 0o777)
+        result = run_hook({"hook_event_name": "Stop"}, {"HOME": home, "CLAURST_WATCH_DIR": open_dir})
+        self.assertEqual((result.returncode, result.stdout), (0, b""))
+        self.assertIn(b"unsafe", result.stderr)
+        self.assertEqual(mode(open_dir), 0o777, "an existing directory is never chmod'ed")
+        self.assertEqual(os.listdir(open_dir), [], "nothing written to the unsafe directory")
+        fallback = os.path.join(home, ".claurst", "watcher", "events-%d.jsonl" % os.getuid())
+        self.assertEqual([e["event"] for e in lines(fallback)], ["Stop"])
+        self.assertEqual(mode(os.path.dirname(fallback)), 0o700, "created by the hook: 0700")
+        # The default itself unsafe: nothing is logged, nothing chmod'ed.
+        os.chmod(os.path.dirname(fallback), 0o777)
+        result = run_hook({"hook_event_name": "Stop"}, {"HOME": home})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"not logging", result.stderr)
+        self.assertEqual(mode(os.path.dirname(fallback)), 0o777)
+        self.assertEqual(len(lines(fallback)), 1)
+        # Shared mode accepts a group-writable directory, not a world-writable one.
+        result = run_hook({"hook_event_name": "Stop"},
+                          {"HOME": home, "CLAURST_WATCH_DIR": open_dir, "CLAURST_WATCH_SHARED": "1"})
+        self.assertIn(b"unsafe", result.stderr)
+        self.assertEqual(os.listdir(open_dir), [])
 
     def test_symlinks_and_fifos_are_not_followed_and_never_block(self):
         target = os.path.join(self.dir, "victim")
@@ -169,14 +202,36 @@ class SummaryTests(unittest.TestCase):
 
     def test_every_users_log_is_read_in_time_order(self):
         d = tempfile.mkdtemp()
-        with open(os.path.join(d, "events-1000.jsonl"), "w") as f:
+        me = os.getuid()
+        with open(os.path.join(d, "events-%d.jsonl" % me), "w") as f:
             f.write(json.dumps({"ts": 3.0, "event": "Stop", "pid": 1}) + "\n")
-        with open(os.path.join(d, "events-1001.jsonl"), "w") as f:
+        with open(os.path.join(d, "events.jsonl"), "w") as f:  # legacy name: the server's user
             f.write(json.dumps({"ts": 1.0, "event": "SessionStart", "pid": 2}) + "\n")
-        with open(os.path.join(d, "events-1000.jsonl.1"), "w") as f:
+        with open(os.path.join(d, "events-%d.jsonl.1" % me), "w") as f:
             f.write(json.dumps({"ts": 2.0, "event": "PreToolUse", "pid": 1}))  # no final newline
         events = server.read_events(server.log_files(d))
         self.assertEqual([e["ts"] for e in events], [1.0, 2.0, 3.0])
+        self.assertEqual({e["_uid"] for e in events}, {me})
+
+    def test_log_files_are_read_only_when_safe(self):
+        """Final wave M5: a log is read only as a regular file owned by the
+        uid in its name, never through a symlink, never blocking on a FIFO."""
+        d = tempfile.mkdtemp()
+        other = os.getuid() + 1
+        # A file named for another uid but owned by us (a forged log).
+        with open(os.path.join(d, "events-%d.jsonl" % other), "w") as f:
+            f.write(json.dumps({"ts": 1.0, "event": "Stop", "pid": 1}) + "\n")
+        # A symlink to a file.
+        real = os.path.join(d, "real.txt")
+        with open(real, "w") as f:
+            f.write(json.dumps({"ts": 2.0, "event": "Stop", "pid": 2}) + "\n")
+        os.symlink(real, os.path.join(d, "events-%d.jsonl" % os.getuid()))
+        # A FIFO with no writer.
+        os.mkfifo(os.path.join(d, "events-%d.jsonl.1" % os.getuid()))
+        started = time.time()
+        events = server.read_events(server.log_files(d))
+        self.assertEqual(events, [])
+        self.assertLess(time.time() - started, 5, "a FIFO never blocks the reader")
 
 
 def raw_request(connect, request):
@@ -330,6 +385,79 @@ class ServerTests(unittest.TestCase):
         status, body = self.post({"pid": self.proc.pid, "signal": "TERM"}, self.token)
         self.assertEqual(status, 200, body)
         self.assertEqual(self.proc.wait(timeout=10), -signal.SIGTERM)
+
+
+class MultiUserTests(ServerTests):
+    """Final wave M4: with a user map, each web user (from the proxy's
+    X-Remote-User) sees and stops only their unix user's processes."""
+
+    def setUp(self):
+        super().setUp()
+        import pwd
+        self.me = pwd.getpwuid(os.getuid()).pw_name
+        other = [p.pw_name for p in pwd.getpwall() if p.pw_uid != os.getuid()][0]
+        path = os.path.join(self.dir, "users.map")
+        with open(path, "w") as f:
+            f.write("# web user  unix user\nalice %s\nbob %s  # someone else\nboss *\n" % (self.me, other))
+        os.chmod(path, 0o644)
+        self.httpd.RequestHandlerClass = server.make_handler(
+            self.dir, self.token, self.SECRET, ["127.0.0.1:%d" % self.port],
+            user_map=server.read_user_map(path))
+
+    def as_user(self, method, path, user, body=None):
+        headers = {"X-Watcher-Auth": self.SECRET, "Content-Type": "application/json",
+                   "X-Watcher-Token": self.token}
+        if user is not None:
+            headers["X-Remote-User"] = user
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url(path), data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def pids(self, user):
+        status, data = self.as_user("GET", "/api/processes", user)
+        self.assertEqual(status, 200, data)
+        return [p["pid"] for p in data["processes"]]
+
+    def test_each_web_user_sees_and_stops_only_their_processes(self):
+        self.assertIn(self.proc.pid, self.pids("alice"))
+        self.assertNotIn(self.proc.pid, self.pids("bob"))
+        self.assertIn(self.proc.pid, self.pids("boss"), "an admin sees all")
+        for user in (None, "", "mallory"):
+            status, reply = self.as_user("GET", "/api/processes", user)
+            self.assertEqual(status, 403, (user, reply))
+        status, reply = self.as_user("POST", "/api/stop", "bob", {"pid": self.proc.pid, "signal": "TERM"})
+        self.assertEqual(status, 403, reply)
+        status, reply = self.as_user("POST", "/api/stop", None, {"pid": self.proc.pid, "signal": "TERM"})
+        self.assertEqual(status, 403, reply)
+        self.assertIsNone(self.proc.poll())
+        status, reply = self.as_user("POST", "/api/stop", "alice", {"pid": self.proc.pid, "signal": "TERM"})
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.proc.wait(timeout=10), -signal.SIGTERM)
+
+    def test_the_user_map_must_be_private_and_valid(self):
+        path = os.path.join(self.dir, "bad.map")
+        with open(path, "w") as f:
+            f.write("alice %s\n" % self.me)
+        os.chmod(path, 0o666)
+        with self.assertRaises(SystemExit):
+            server.read_user_map(path)
+        os.chmod(path, 0o600)
+        self.assertEqual(server.read_user_map(path), {"alice": self.me})
+        for bad in ("alice no-such-user-xyz\n", "alice\n", "# only a comment\n"):
+            with open(path, "w") as f:
+                f.write(bad)
+            with self.assertRaises(SystemExit, msg=bad):
+                server.read_user_map(path)
+
+    # The single-user tests do not apply with a user map.
+    test_lists_live_claurst_processes_with_activity_and_output = None
+    test_every_request_needs_the_proxy_secret_and_an_allowed_host = None
+    test_bad_bodies_are_refused = None
+    test_stop_needs_the_token_and_only_signals_own_claurst_processes = None
 
 
 class ListenTests(unittest.TestCase):

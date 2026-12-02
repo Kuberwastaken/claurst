@@ -54,11 +54,25 @@ The server never offers an unauthenticated control surface.
   claurst at the moment of the kill: their executable or argv[0] is named
   `claurst*`. The process is pinned with a pidfd before the checks, so a
   reused pid cannot be hit. It signals only processes of its own user,
-  unless it is started with `--allow-other-users`. **Do not run it as
-  root.** Run it as the user whose sessions it may stop.
+  unless it is started with `--allow-other-users`. **Without a user map,
+  do not run it as root.** Run it as the user whose sessions it may stop.
+  With `--user-map` (below) the map limits each web user instead.
 - **The output tail is read safely.** It is read by opening
-  `/proc/<pid>/fd/1` itself, so the kernel checks access on the real stdout
-  file. The path that fd points to is never opened by name.
+  `/proc/<pid>/fd/1` itself (`O_NOCTTY`, non-blocking), so the kernel checks
+  access on the real stdout file. The path that fd points to is never opened
+  by name.
+- **Logs are read safely.** A log is read only when it is a regular file
+  owned by the uid in its name (`events-<uid>.jsonl`; a file without a uid
+  must be the server user's), opened with `O_NOFOLLOW`, `O_NONBLOCK` and
+  `O_NOCTTY`, so a symlink, FIFO or forged file is skipped. An event shows
+  only on a process of the user whose file holds it, so nobody can write
+  activity into another user's row.
+- **Several web users (optional).** With `--user-map FILE`, the proxy sends
+  the web login in `X-Remote-User` (`--user-header` to change it). Each web
+  user sees and stops only the processes of the unix user the map gives
+  them; `*` marks an admin who sees and stops all. A request without the
+  header, or from a web user not in the map, gets 403. See "Several users"
+  below.
 
 ## Log files
 
@@ -89,8 +103,14 @@ environment of the web terminal or harness that starts them:
 export CLAURST_WATCH_DIR=/var/log/claurst-watch CLAURST_WATCH_SHARED=1
 ```
 
-In shared mode the files are 0640, so the group can read them, and the
-directory is left as it is. Start the server with
+In shared mode the files are 0640, so the group can read them.
+
+The hook never changes the mode of a directory it did not create (an
+existing log directory, `$HOME`, a shared directory). It uses a log
+directory only when it is safe: in private mode the user's own and not
+writable by group or others; in shared mode not writable by everyone
+(unless sticky). Otherwise it warns on stderr and falls back to the private
+default `~/.claurst/watcher`, or logs nothing when that is unsafe too. Start the server with
 `--log-dir /var/log/claurst-watch`. Signalling still covers only the
 server's own user, unless you add `--allow-other-users`.
 
@@ -120,30 +140,57 @@ server's own user, unless you add `--allow-other-users`.
        [--log-dir /var/log/claurst-watch]
    ```
 
-   The socket's group must be one that nginx is in. Two ways to set that up:
-   - `install -d -o <user> -g www-data -m 2750 /run/claurst-watcher`, so the
-     socket inherits group `www-data`;
-   - or run the server with that group.
-
    Pages: `/` and `/agents` (the same page, refreshed every 3 s) and
    `/api/processes` (JSON).
 
-   As a systemd service:
+   **Who must reach the socket.** Only the nginx worker that proxies to it.
+   - **If nginx runs as root** (`user root;` in
+     `/etc/nginx/nginx.conf`). Root can open any socket, so the socket
+     needs no group at all: keep it private to the server's user.
 
-   ```ini
-   # /etc/systemd/system/claurst-watcher.service
-   [Unit]
-   Description=claurst watcher page
-   [Service]
-   User=alice
-   Group=www-data
-   RuntimeDirectory=claurst-watcher
-   RuntimeDirectoryMode=0750
-   ExecStart=/usr/bin/python3 /path/to/contrib/claurst-watcher/server/claurst_watch_server.py --socket /run/claurst-watcher/watcher.sock --socket-mode 0660
-   Restart=on-failure
-   [Install]
-   WantedBy=multi-user.target
-   ```
+     ```ini
+     # /etc/systemd/system/claurst-watcher.service (nginx runs as root)
+     [Unit]
+     Description=claurst watcher page
+     [Service]
+     User=alice
+     RuntimeDirectory=claurst-watcher
+     RuntimeDirectoryMode=0700
+     ExecStart=/usr/bin/python3 /path/to/contrib/claurst-watcher/server/claurst_watch_server.py --socket /run/claurst-watcher/watcher.sock --socket-mode 0600
+     Restart=on-failure
+     [Install]
+     WantedBy=multi-user.target
+     ```
+
+   - **nginx running as an unprivileged user** (for example `www-data`):
+     the server keeps its own group (no `Group=www-data`, which would give
+     the server process that group's rights). Instead the socket's directory
+     is setgid `www-data`, so the socket is created with group `www-data`,
+     and mode 0660 lets nginx connect. systemd's `RuntimeDirectory=` cannot
+     set a group other than the service's, so create the directory with
+     tmpfiles.d:
+
+     ```ini
+     # /etc/tmpfiles.d/claurst-watcher.conf
+     d /run/claurst-watcher 2750 alice www-data -
+     ```
+
+     ```ini
+     # /etc/systemd/system/claurst-watcher.service (nginx as www-data)
+     [Unit]
+     Description=claurst watcher page
+     After=systemd-tmpfiles-setup.service
+     [Service]
+     User=alice
+     ExecStart=/usr/bin/python3 /path/to/contrib/claurst-watcher/server/claurst_watch_server.py --socket /run/claurst-watcher/watcher.sock --socket-mode 0660
+     Restart=on-failure
+     [Install]
+     WantedBy=multi-user.target
+     ```
+
+     Then `sudo systemd-tmpfiles --create /etc/tmpfiles.d/claurst-watcher.conf`
+     once (it runs at every boot by itself). The directory is 2750, so
+     `www-data` can reach the socket but not create files there.
 
 3. **Put it behind an existing web login** (`/etc/nginx/nginx.conf`,
    Basic auth). Add this block inside the `server { … }` that serves the
@@ -184,6 +231,53 @@ server's own user, unless you add `--allow-other-users`.
    ```
 
    This snippet is documentation only. It is not installed anywhere.
+
+## Several users
+
+By default the page shows every claurst process on the machine, and stops
+only the server user's own (or any, with `--allow-other-users`). When
+several people log in to the web terminal, give each one only their own
+processes:
+
+1. A map from web login to unix user, not writable by group or others. `*`
+   marks an admin who sees and stops all processes:
+
+   ```text
+   # /etc/claurst-watcher/users (chmod 644, owned by root)
+   alice   alice
+   bob  bob
+   admin   *
+   ```
+
+2. Start the server with the map (it needs the right to signal the mapped
+   users' processes, so in this mode it runs as root or with
+   `CAP_KILL`):
+
+   ```sh
+   python3 …/claurst_watch_server.py --socket /run/claurst-watcher/watcher.sock \
+       --socket-mode 0600 --user-map /etc/claurst-watcher/users \
+       --log-dir /var/log/claurst-watch
+   ```
+
+3. In the nginx location, pass the Basic-auth login to the watcher. nginx's
+   `proxy_set_header` replaces any `X-Remote-User` a browser sends, so the
+   header always holds the login nginx checked:
+
+   ```nginx
+   location /agents/ {
+       auth_basic           "claurst";
+       auth_basic_user_file /etc/nginx/htpasswd;
+       proxy_pass           http://unix:/run/claurst-watcher/watcher.sock:/;
+       proxy_set_header     Host claurst-watcher;
+       proxy_set_header     X-Remote-User $remote_user;   # the Basic-auth login
+       proxy_http_version   1.1;
+       proxy_buffering      off;
+   }
+   ```
+
+A request without the header (a proxy that does not set it, or a client
+that reaches the socket directly) or from a login that is not in the map is
+refused with 403. Each user's events come only from their own log file.
 
 ## Remove
 

@@ -23,6 +23,14 @@ surface:
 - Signals go only to processes that are claurst at the moment of the kill
   (checked through a pidfd), and only to the server's own user unless
   --allow-other-users is given.
+- Several web users (--user-map FILE with --user-header, default
+  X-Remote-User, set by the proxy from its login): each web user sees and
+  stops only the processes of the unix user the map gives them; admin
+  entries ("*") see all. A request without the header, or from a web user
+  not in the map, is refused.
+- Log files are read only when they are regular files owned by the uid in
+  their name (events-<uid>.jsonl), opened without following symlinks, and
+  an event is attached only to a process of the user whose file holds it.
 
 Pages: / and /agents (the same page), /api/processes (JSON), POST /api/stop
 (JSON {pid, signal}, with the page's X-Watcher-Token header).
@@ -31,10 +39,12 @@ usage: claurst_watch_server.py [--socket PATH [--socket-mode 0660]]
                                [--port N --auth-file FILE [--host 127.0.0.1|::1]]
                                [--proxy-host NAME]... [--log-dir DIR]
                                [--allow-other-users]
+                               [--user-map FILE [--user-header X-Remote-User]]
 """
 import argparse
 import glob
 import json
+import re
 import os
 import pwd
 import secrets
@@ -116,11 +126,22 @@ def started_at(pid, btime, hz):
         return None
 
 
-def owner(pid):
+def owner_uid(pid):
     try:
-        return pwd.getpwuid(os.stat("/proc/%d" % pid).st_uid).pw_name
-    except (OSError, KeyError):
+        return os.stat("/proc/%d" % pid).st_uid
+    except OSError:
+        return None
+
+
+def user_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, TypeError):
         return "?"
+
+
+def owner(pid):
+    return user_name(owner_uid(pid))
 
 
 def readlink(path):
@@ -142,9 +163,11 @@ def claurst_processes():
         args = cmdline(pid)
         if not is_claurst(args):
             continue
+        uid = owner_uid(pid)
         out.append({
             "pid": pid,
-            "user": owner(pid),
+            "uid": uid,
+            "user": user_name(uid),
             "cwd": readlink("/proc/%d/cwd" % pid),
             "cmd": " ".join(args)[:400],
             "started": started_at(pid, btime, hz),
@@ -160,7 +183,8 @@ def tail_stdout(pid, lines):
     kernel's access check), never the path it resolves to, which another
     user could swap for a symlink."""
     try:
-        fd = os.open("/proc/%d/fd/1" % pid, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open("/proc/%d/fd/1" % pid,
+                     os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
     except OSError:
         return None
     try:
@@ -180,29 +204,67 @@ def tail_stdout(pid, lines):
 # Watcher log
 # ---------------------------------------------------------------------------
 
+READ_FLAGS = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+              | getattr(os, "O_CLOEXEC", 0))
+UID_IN_NAME = re.compile(r"^events-(\d+)\.jsonl(\.1)?$")
+
+
+def expected_owner(path):
+    """The uid that must own a log: the one in its name (events-<uid>.jsonl),
+    else the server's own user (an explicitly named or legacy file)."""
+    m = UID_IN_NAME.match(os.path.basename(path))
+    return int(m.group(1)) if m else os.getuid()
+
+
+def read_log_tail(path, max_bytes):
+    """(owner uid, the last `max_bytes` of the file) when `path` is a regular
+    file owned by its expected owner, opened without following a symlink
+    and without blocking on a FIFO; None otherwise."""
+    try:
+        fd = os.open(path, READ_FLAGS)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != expected_owner(path):
+            return None
+        size = st.st_size
+        os.lseek(fd, max(0, size - max_bytes), os.SEEK_SET)
+        parts, left = [], min(size, max_bytes)
+        while left > 0:
+            chunk = os.read(fd, min(left, 1 << 20))
+            if not chunk:
+                break
+            parts.append(chunk)
+            left -= len(chunk)
+        data = b"".join(parts)
+        if size > max_bytes:
+            data = data.split(b"\n", 1)[-1]  # drop the cut first line
+        return st.st_uid, data
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def read_events(paths, max_bytes=LOG_SCAN_BYTES):
     """Events from the end of each log file (rotated ones first), sorted by
-    time. Bad lines are skipped."""
-    chunks = []
-    for candidate in paths:
-        try:
-            size = os.path.getsize(candidate)
-        except OSError:
-            continue
-        with open(candidate, "rb") as f:
-            f.seek(max(0, size - max_bytes))
-            data = f.read()
-            if size > max_bytes:
-                data = data.split(b"\n", 1)[-1]  # drop the cut first line
-            chunks.append(data + b"\n")
+    time, each tagged with the uid owning its file (`_uid`). Bad lines and
+    unsafe files are skipped."""
     events = []
-    for line in b"".join(chunks).decode("utf-8", "replace").splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
+    for candidate in paths:
+        got = read_log_tail(candidate, max_bytes)
+        if got is None:
             continue
-        if isinstance(event, dict):
-            events.append(event)
+        uid, data = got
+        for line in data.decode("utf-8", "replace").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                event["_uid"] = uid
+                events.append(event)
     events.sort(key=lambda e: e.get("ts") if isinstance(e.get("ts"), (int, float)) else 0)
     return events
 
@@ -259,11 +321,21 @@ def describe(e):
     return event or "?"
 
 
-def snapshot(log_dir, extra_logs=()):
+def snapshot(log_dir, extra_logs=(), visible_uid=None):
+    """The page's data. `visible_uid` limits it to one unix user's processes
+    (a mapped web user); None shows all."""
     now = time.time()
-    per_pid = summarize(read_events(log_files(log_dir, extra_logs)))
+    processes = [p for p in claurst_processes()
+                 if visible_uid is None or p.get("uid") == visible_uid]
+    events = read_events(log_files(log_dir, extra_logs))
+    # An event counts only for a process of the user whose file holds it
+    # (or root's): nobody can write activity into another user's row.
+    owners = {p["pid"]: p.get("uid") for p in processes}
+    events = [e for e in events
+              if e.get("pid") in owners and e.get("_uid") in (owners[e.get("pid")], 0)]
+    per_pid = summarize(events)
     rows = []
-    for p in claurst_processes():
+    for p in processes:
         info = per_pid.get(p["pid"], {})
         last = info.get("last")
         output = tail_stdout(p["pid"], OUTPUT_TAIL_LINES)
@@ -274,7 +346,7 @@ def snapshot(log_dir, extra_logs=()):
             activity=describe(last),
             last_ts=last.get("ts") if last else None,
             running_tool=info.get("running_tool"),
-            events=list(info.get("events", [])),
+            events=[{k: v for k, v in e.items() if k != "_uid"} for e in info.get("events", [])],
             output=output,
         ))
     return {"now": now, "log": log_dir, "processes": rows}
@@ -289,7 +361,7 @@ def is_claurst_process(pid):
     return is_claurst(cmdline(pid))
 
 
-def stop_process(pid, sig_name, allow_other_users=False):
+def stop_process(pid, sig_name, allow_other_users=False, only_uid=None):
     """Send a signal to a claurst process (never to anything else). The
     process is pinned with a pidfd first, so the checks (still claurst,
     owner) and the signal refer to the same process even if the pid is
@@ -314,7 +386,11 @@ def stop_process(pid, sig_name, allow_other_users=False):
             uid = os.stat("/proc/%d" % pid).st_uid
         except OSError:
             return 404, "pid %d has exited" % pid
-        if uid != os.getuid() and not allow_other_users:
+        if only_uid is not None:
+            # A mapped web user: only their unix user's processes.
+            if uid != only_uid:
+                return 403, "pid %d is not one of your processes" % pid
+        elif uid != os.getuid() and not allow_other_users:
             return 403, "pid %d belongs to another user (start the server with --allow-other-users to allow that)" % pid
         try:
             if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
@@ -391,12 +467,46 @@ refresh(); setInterval(refresh, 3000);
 """
 
 
+ADMIN = "*"
+
+
+def read_user_map(path):
+    """web user -> unix user name (or "*" for an admin who sees all), from a
+    file of "web_user unix_user" lines (# comments). The file must not be
+    writable by group or others. Unix users must exist."""
+    st = os.stat(path)
+    if st.st_mode & 0o022:
+        raise SystemExit("refusing %s: the user map must not be writable by group or others" % path)
+    mapping = {}
+    with open(path, encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) != 2:
+                raise SystemExit("%s:%d: expected 'web_user unix_user' (or 'web_user *')" % (path, number))
+            web, unix = parts
+            if unix != ADMIN:
+                try:
+                    pwd.getpwnam(unix)
+                except KeyError:
+                    raise SystemExit("%s:%d: no unix user %r" % (path, number, unix))
+            mapping[web] = unix
+    if not mapping:
+        raise SystemExit("refusing %s: the user map is empty" % path)
+    return mapping
+
+
 def make_handler(log_dir, token, auth_secret=None, allowed_hosts=(), allow_other_users=False,
-                 extra_logs=()):
+                 extra_logs=(), user_map=None, user_header="X-Remote-User"):
     """The request handler. `token` guards POST against cross-site requests
     (the page carries it); `auth_secret`, when set, must be in every
     request's X-Watcher-Auth header (injected by the proxy); the Host
-    header must be one of `allowed_hosts`."""
+    header must be one of `allowed_hosts`. With `user_map` (web user ->
+    unix user or "*"), every request must name its web user in
+    `user_header` (set by the proxy) and sees only that unix user's
+    processes."""
     allowed = {h.lower() for h in allowed_hosts}
 
     class Handler(BaseHTTPRequestHandler):
@@ -420,6 +530,25 @@ def make_handler(log_dir, token, auth_secret=None, allowed_hosts=(), allow_other
             ):
                 self._json(401, {"message": "missing or wrong X-Watcher-Auth"})
                 return False
+            if user_map is not None:
+                web_user = (self.headers.get(user_header) or "").strip()
+                if not web_user:
+                    self._json(403, {"message": "no %s header (multi-user mode needs the proxy to send it)" % user_header})
+                    return False
+                unix = user_map.get(web_user)
+                if unix is None:
+                    self._json(403, {"message": "web user %r is not in the user map" % web_user})
+                    return False
+                if unix == ADMIN:
+                    self.visible_uid = None
+                else:
+                    try:
+                        self.visible_uid = pwd.getpwnam(unix).pw_uid
+                    except KeyError:
+                        self._json(403, {"message": "unix user %r no longer exists" % unix})
+                        return False
+            else:
+                self.visible_uid = None
             return True
 
         def _send(self, code, body, ctype):
@@ -443,7 +572,7 @@ def make_handler(log_dir, token, auth_secret=None, allowed_hosts=(), allow_other
                 # The stop token goes only to authorized requests.
                 self._send(200, PAGE.replace("__TOKEN__", token), "text/html; charset=utf-8")
             elif path.endswith("/api/processes"):
-                self._json(200, snapshot(log_dir, extra_logs))
+                self._json(200, snapshot(log_dir, extra_logs, self.visible_uid))
             else:
                 self._send(404, "not found", "text/plain")
 
@@ -470,7 +599,14 @@ def make_handler(log_dir, token, auth_secret=None, allowed_hosts=(), allow_other
                 return self._json(400, {"message": "bad JSON"})
             if not isinstance(body, dict):
                 return self._json(400, {"message": "the body must be a JSON object"})
-            code, message = stop_process(body.get("pid"), body.get("signal", "TERM"), allow_other_users)
+            if user_map is not None:
+                # The map decides: a mapped user stops their unix user's
+                # processes, an admin any claurst process.
+                code, message = stop_process(
+                    body.get("pid"), body.get("signal", "TERM"),
+                    allow_other_users=self.visible_uid is None, only_uid=self.visible_uid)
+            else:
+                code, message = stop_process(body.get("pid"), body.get("signal", "TERM"), allow_other_users)
             self._json(code, {"message": message})
 
     return Handler
@@ -499,6 +635,8 @@ def read_secret(path):
 def build_server(args, token):
     """The listening server for the parsed `args` (see main)."""
     secret = read_secret(args.auth_file) if args.auth_file else None
+    user_map = read_user_map(args.user_map) if getattr(args, "user_map", None) else None
+    user_header = getattr(args, "user_header", None) or "X-Remote-User"
     proxy_hosts = [h.lower() for h in args.proxy_host]
     extra_logs = [args.log] if args.log else []
     if args.port is not None:
@@ -513,7 +651,8 @@ def build_server(args, token):
         port = server.server_address[1]
         hosts = ["127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port] + proxy_hosts
         server.RequestHandlerClass = make_handler(
-            args.log_dir, token, secret, hosts, args.allow_other_users, extra_logs)
+            args.log_dir, token, secret, hosts, args.allow_other_users, extra_logs,
+            user_map, user_header)
         return server, "http://%s:%d/" % ("[::1]" if args.host == "::1" else args.host, port)
     path = args.socket
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -525,7 +664,7 @@ def build_server(args, token):
     try:
         server = UnixHTTPServer(path, make_handler(
             args.log_dir, token, secret, ["claurst-watcher", "localhost"] + proxy_hosts,
-            args.allow_other_users, extra_logs))
+            args.allow_other_users, extra_logs, user_map, user_header))
     finally:
         os.umask(old_umask)
     os.chmod(path, int(args.socket_mode, 8))
@@ -549,6 +688,11 @@ def main(argv=None):
     ap.add_argument("--log", default=None, help="an extra log file to read")
     ap.add_argument("--allow-other-users", action="store_true",
                     help="allow signalling claurst processes of other users")
+    ap.add_argument("--user-map", default=None,
+                    help="file of 'web_user unix_user' lines ('web_user *' = admin): multi-user "
+                         "mode, each web user sees and stops only their unix user's processes")
+    ap.add_argument("--user-header", default="X-Remote-User",
+                    help="header the proxy puts the web login in (default %(default)s)")
     args = ap.parse_args(argv)
     try:
         if int(args.socket_mode, 8) & 0o007:
