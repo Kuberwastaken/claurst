@@ -1,6 +1,7 @@
 // render.rs â€” All ratatui rendering logic.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::agents_view::render_agents_menu;
 use crate::app::{App, ContextMenuKind, SystemAnnotation, SystemMessageStyle, ToolStatus, ToolUseBlock};
@@ -489,7 +490,8 @@ pub(crate) fn thinking_expanded_key(expanded: &std::collections::HashSet<u64>) -
 #[derive(Clone)]
 struct MessageLinesCache {
     key: MessageLinesCacheKey,
-    lines: Vec<RenderedLineItem>,
+    /// Shared with every frame (never copied whole).
+    lines: Rc<Vec<RenderedLineItem>>,
 }
 
 /// Cache key for the *committed prefix* served during streaming: all messages
@@ -513,12 +515,23 @@ struct CompletedMsgCacheKey {
     annotations_ptr: usize,
     annotations_len: usize,
     thinking_expanded: u64,
+    /// The tool blocks as they are drawn (id, status, sizes, turn): a tool
+    /// that starts or ends re-keys the entry; streaming text does not.
+    tool_blocks: u64,
+    accent: Color,
 }
 
+/// The committed part of a streaming transcript: every turn before the live
+/// one, plus the live turn's committed part (its prompt, its committed
+/// replies and its tool calls up to the first one still running). Only the
+/// live part ([`LiveTurnPart`]) and the trailing annotations are drawn per
+/// frame.
 #[derive(Clone)]
 struct CompletedMsgCache {
     key: CompletedMsgCacheKey,
-    lines: Vec<RenderedLineItem>,
+    lines: Rc<Vec<RenderedLineItem>>,
+    live: Rc<LiveTurnPart>,
+    trailing: Rc<Vec<RenderedLineItem>>,
 }
 
 thread_local! {
@@ -1362,8 +1375,9 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
     // Store the actual message pane bounds for mouse event handling (text selection, scrolling).
     app.last_msg_area.set(msg_area);
 
-    let lines = render_message_items(app, msg_area.width);
-    render_transcript_lines(frame, app, msg_area, &[&lines], true);
+    let parts = render_message_segments(app, msg_area.width);
+    let segments: Vec<&[RenderedLineItem]> = parts.iter().map(|p| p.as_slice()).collect();
+    render_transcript_lines(frame, app, msg_area, &segments, true);
 }
 
 /// Draw transcript `lines` into `msg_area` with the pane's scrolling,
@@ -1401,38 +1415,43 @@ fn render_transcript_lines(
         .take(msg_area.height as usize)
         .cloned()
         .collect();
+    // The sticky turn header (as stock's VirtualList pins it): the last
+    // header entirely above the viewport is drawn over its first row.
+    let sticky: Option<RenderedLineItem> = if scroll > 0 {
+        all().take(scroll).filter(|item| item.is_header).last().cloned()
+    } else {
+        None
+    };
 
     // Highlight search matches in transcript when global search is active
-    let window = if app.global_search.visible && !app.global_search.query.is_empty() {
+    let highlight = |mut item: RenderedLineItem| -> RenderedLineItem {
+        if !(app.global_search.visible && !app.global_search.query.is_empty()) {
+            return item;
+        }
         let query_lc = app.global_search.query.to_lowercase();
-        window
-            .into_iter()
-            .map(|mut item| {
-                if item.search_text.to_lowercase().contains(query_lc.as_str()) {
-                    // Re-render the line with yellow highlight on matching spans
-                    let highlighted_spans: Vec<Span<'static>> = item
-                        .line
-                        .spans
-                        .into_iter()
-                        .map(|span| {
-                            if span.content.to_lowercase().contains(query_lc.as_str()) {
-                                Span::styled(
-                                    span.content,
-                                    span.style.bg(Color::Rgb(60, 50, 0)).fg(Color::Yellow),
-                                )
-                            } else {
-                                span
-                            }
-                        })
-                        .collect();
-                    item.line = ratatui::text::Line::from(highlighted_spans);
-                }
-                item
-            })
-            .collect()
-    } else {
-        window
+        if item.search_text.to_lowercase().contains(query_lc.as_str()) {
+            // Re-render the line with yellow highlight on matching spans
+            let highlighted_spans: Vec<Span<'static>> = item
+                .line
+                .spans
+                .into_iter()
+                .map(|span| {
+                    if span.content.to_lowercase().contains(query_lc.as_str()) {
+                        Span::styled(
+                            span.content,
+                            span.style.bg(Color::Rgb(60, 50, 0)).fg(Color::Yellow),
+                        )
+                    } else {
+                        span
+                    }
+                })
+                .collect();
+            item.line = ratatui::text::Line::from(highlighted_spans);
+        }
+        item
     };
+    let window: Vec<RenderedLineItem> = window.into_iter().map(highlight).collect();
+    let sticky = sticky.map(highlight);
 
     // Publish the max meaningful scroll offset so the next scroll event can
     // clamp `scroll_offset` against it (the content height is only known here,
@@ -1475,10 +1494,16 @@ fn render_transcript_lines(
     // Track scroll offset for selection validation
     app.last_render_scroll_offset.set(scroll as u16);
 
-    // The window starts at the first row in view.
+    // The window starts at the first row in view. With a sticky header it
+    // goes first, one row above the viewport, so the list pins it over row
+    // 0 exactly as it pinned it over the full list.
     list.sticky_bottom = false;
-    list.set_items(window);
-    list.scroll_offset = 0;
+    let pinned = sticky.is_some();
+    let mut items = Vec::with_capacity(window.len() + 1);
+    items.extend(sticky);
+    items.extend(window);
+    list.set_items(items);
+    list.scroll_offset = if pinned { 1 } else { 0 };
 
     // Project the keyboard selection's content lines to screen rows so
     // apply_selection_highlight (the topmost post-pass in render_app) can
@@ -1572,8 +1597,9 @@ fn render_agent_transcript(
 ) {
     app.footer_right_column_area.set(Rect::default());
     app.last_msg_area.set(area);
-    let (head, body, tail) = agent_transcript_items(app, view, area.width);
-    render_transcript_lines(frame, app, area, &[&head, &body, &tail], false);
+    let parts = agent_transcript_items(app, view, area.width);
+    let segments: Vec<&[RenderedLineItem]> = parts.iter().map(|p| p.as_slice()).collect();
+    render_transcript_lines(frame, app, area, &segments, false);
 }
 
 /// Forget the agent view's cached body (the view was closed).
@@ -1585,6 +1611,8 @@ pub(crate) fn clear_agent_view_cache() {
 #[derive(Clone, PartialEq)]
 struct AgentViewCacheKey {
     agent_id: String,
+    /// The transcript's committed revision: streaming text does not change
+    /// it, so a streaming agent is served from cache.
     version: u64,
     width: u16,
     /// The expanded thinking blocks (the set's contents, not its size).
@@ -1594,12 +1622,14 @@ struct AgentViewCacheKey {
 
 struct AgentViewCache {
     key: AgentViewCacheKey,
-    /// The static part of the view (markers and the conversation), shared
-    /// with each frame without copying.
-    body: std::rc::Rc<Vec<RenderedLineItem>>,
-    /// The loop's status line while the agent runs (drawn per frame with a
-    /// spinner).
-    status: Option<String>,
+    /// The committed part of the view (markers and the conversation up to
+    /// the live part of its last turn), shared with each frame.
+    body: Rc<Vec<RenderedLineItem>>,
+    /// The live part's inputs (`None`: no turn to split; the body is then
+    /// the whole conversation, built from a copy each time it changes).
+    live: Option<Rc<LiveTurnPart>>,
+    /// The annotations after the last message.
+    trailing: Rc<Vec<RenderedLineItem>>,
 }
 
 thread_local! {
@@ -1613,12 +1643,15 @@ thread_local! {
     pub(crate) static AGENT_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The agent's conversation, built from a copy of its transcript.
+/// The agent's conversation, built from a copy of its transcript: the
+/// committed items, the live part's inputs and the trailing annotations
+/// (see [`build_committed_split`]); without a turn, the whole conversation
+/// as the committed items.
 fn agent_transcript_body(
     app: &App,
     state: &claurst_query::TranscriptState,
     width: u16,
-) -> Vec<RenderedLineItem> {
+) -> (Vec<RenderedLineItem>, Option<LiveTurnPart>, Vec<RenderedLineItem>) {
     use claurst_query::{NoteKind, ToolCallStatus};
     let tool_blocks: Vec<ToolUseBlock> = state
         .tool_calls
@@ -1657,9 +1690,12 @@ fn agent_transcript_body(
         turn_metadata: &[],
         system_annotations: &annotations,
     };
-    // Fixed frame: the cached body never depends on the animation; the
-    // view draws its spinner line separately each frame.
-    build_view_items(app, &conversation, width, 0)
+    // Fixed frame for the committed part: it never depends on the
+    // animation (running tool calls are in the live part).
+    match build_committed_split(app, &conversation, width, 0) {
+        Some((items, live, trailing)) => (items, Some(live), trailing),
+        None => (build_view_items(app, &conversation, width, 0), None, Vec::new()),
+    }
 }
 
 /// Index in the agent view's `body` right after the prompt of the oldest
@@ -1688,11 +1724,7 @@ fn agent_transcript_items(
     app: &App,
     view: &crate::agent_view::AgentViewState,
     width: u16,
-) -> (
-    Vec<RenderedLineItem>,
-    std::rc::Rc<Vec<RenderedLineItem>>,
-    Vec<RenderedLineItem>,
-) {
+) -> Vec<Rc<Vec<RenderedLineItem>>> {
     // A live entry, or the history row of an agent that left the panel.
     let entry = app.agents_panel.registry().get_known(&view.agent_id);
     let dim = Style::default().fg(Color::DarkGray);
@@ -1723,16 +1755,26 @@ fn agent_transcript_items(
         false,
     );
 
-    // The body (the agent's conversation) is rebuilt only when the
-    // transcript changed (its version), the width, the expanded thinking
-    // blocks or the accent changed; the animation is drawn in the tail.
-    // The transcript lock is held only to copy the state, never while
+    // The committed body (the agent's conversation up to the live part of
+    // its last turn) is rebuilt only when the transcript's committed
+    // revision, the width, the expanded thinking blocks or the accent
+    // change: streaming text and the animation are drawn per frame. The
+    // transcript lock is held only to copy what is needed, never while
     // rendering, so the agent's event forwarder is not held up.
     let transcript = view.session.transcript().clone();
-    let running = transcript.lock().running;
+    let (committed, running, status, live_text, live_thinking) = {
+        let state = transcript.lock();
+        (
+            transcript.committed_version(),
+            state.running,
+            state.status.clone().filter(|_| state.running),
+            state.streaming_text.clone(),
+            state.streaming_thinking.clone(),
+        )
+    };
     let key = AgentViewCacheKey {
         agent_id: view.agent_id.clone(),
-        version: transcript.version(),
+        version: committed,
         width,
         expanded: thinking_expanded_key(&app.thinking_expanded),
         accent: app.accent_color,
@@ -1742,26 +1784,37 @@ fn agent_transcript_items(
             .borrow()
             .as_ref()
             .filter(|c| c.key == key)
-            .map(|c| (c.body.clone(), c.status.clone()))
+            .map(|c| (c.body.clone(), c.live.clone(), c.trailing.clone()))
     });
-    let (body, status) = match cached {
+    let (body, live, trailing) = match cached {
         Some(hit) => hit,
         None => {
             let snapshot = transcript.lock().clone();
-            let body = agent_view_static_body(app, &snapshot, width);
+            let (body, live, trailing) = agent_view_static_body(app, &snapshot, width);
             #[cfg(test)]
             AGENT_VIEW_BUILDS.with(|n| n.set(n.get() + 1));
-            let status = snapshot.status.clone().filter(|_| snapshot.running);
-            let body = std::rc::Rc::new(body);
+            let (body, live, trailing) = (Rc::new(body), live.map(Rc::new), Rc::new(trailing));
             AGENT_VIEW_CACHE.with(|cache| {
                 *cache.borrow_mut() = Some(AgentViewCache {
                     key,
                     body: body.clone(),
-                    status: status.clone(),
+                    live: live.clone(),
+                    trailing: trailing.clone(),
                 });
             });
-            (body, status)
+            (body, live, trailing)
         }
+    };
+    // The live part of the last turn: streaming text, live thinking,
+    // running tool calls (with their spinners).
+    let live_items = match &live {
+        Some(live) => {
+            let text = Some(live_text.as_str()).filter(|t| !t.is_empty());
+            let thinking = Some(live_thinking.as_str()).filter(|t| !t.is_empty());
+            let active = running || live.any_running();
+            live_turn_items(live, text, thinking, active, app.frame_count, width)
+        }
+        None => Vec::new(),
     };
 
     // Live tail: the status line with a spinner while the agent runs, and
@@ -1801,7 +1854,7 @@ fn agent_transcript_items(
         push_rendered_items(&mut tail, lines, None, false);
         push_blank_item(&mut tail);
     }
-    (items, body, tail)
+    vec![Rc::new(items), body, Rc::new(live_items), trailing, Rc::new(tail)]
 }
 
 /// The static part of the agent view: the dropped-turns marker, a blank
@@ -1811,10 +1864,10 @@ fn agent_view_static_body(
     app: &App,
     snapshot: &claurst_query::TranscriptState,
     width: u16,
-) -> Vec<RenderedLineItem> {
+) -> (Vec<RenderedLineItem>, Option<LiveTurnPart>, Vec<RenderedLineItem>) {
     let dim = Style::default().fg(Color::DarkGray);
     let mut items = Vec::new();
-    let body = agent_transcript_body(app, snapshot, width);
+    let (body, live, trailing) = agent_transcript_body(app, snapshot, width);
     let steps_marker_at = first_prompt_end(snapshot, &body, width);
     let dropped_turns = snapshot.dropped_turns;
     let dropped_steps = snapshot.dropped_steps;
@@ -1854,7 +1907,7 @@ fn agent_view_static_body(
         body.splice(at..at, marker_items);
     }
     items.extend(body);
-    items
+    (items, live, trailing)
 }
 
 fn push_rendered_items(
@@ -1896,14 +1949,17 @@ fn push_blank_item(items: &mut Vec<RenderedLineItem>) {
     push_rendered_items(items, vec![Line::from("")], None, false);
 }
 
+/// The live thinking block: its shimmering header with the reasoning
+/// `heading`, then the thinking streamed so far.
 fn render_live_thinking_lines(
-    turn: &TranscriptTurn<'_>,
+    heading: Option<String>,
+    live_thinking: &str,
     frame_count: u64,
     width: u16,
 ) -> Vec<Line<'static>> {
     let mut header_spans = vec![Span::raw("  ▼ ")];
     header_spans.extend(shimmer_spans("Thinking", frame_count));
-    if let Some(heading) = turn.reasoning_heading() {
+    if let Some(heading) = heading {
         header_spans.push(Span::styled(
             format!(": {}", heading),
             Style::default()
@@ -1912,9 +1968,7 @@ fn render_live_thinking_lines(
         ));
     }
     let mut lines = vec![Line::from(header_spans)];
-    if let Some(text) = turn.live_thinking {
-        lines.extend(render_thinking_live_content(text, width));
-    }
+    lines.extend(render_thinking_live_content(live_thinking, width));
     lines
 }
 
@@ -1925,6 +1979,53 @@ fn append_turn_items(
     frame_count: u64,
     accent: Color,
 ) {
+    let live = append_turn_committed_items(items, turn, ctx, frame_count, accent);
+    items.extend(live_turn_items(
+        &live,
+        turn.live_text,
+        turn.live_thinking,
+        turn.active,
+        frame_count,
+        ctx.width,
+    ));
+}
+
+/// What a turn's live part needs besides the streaming text, taken from its
+/// committed part (see [`append_turn_committed_items`]).
+#[derive(Debug, Clone, Default)]
+struct LiveTurnPart {
+    /// The turn's tool calls from the first one still running on (drawn each
+    /// frame: their spinners move).
+    blocks: Vec<ToolUseBlock>,
+    /// Row-to-message mapping of the live sections.
+    primary_message_index: usize,
+    /// The reasoning heading of the committed replies (used when the live
+    /// thinking has none).
+    committed_heading: Option<String>,
+    /// The turn's metadata line (drawn once the turn is no longer active).
+    meta_line: Option<Line<'static>>,
+    /// The turn has committed replies or tool calls.
+    has_committed_content: bool,
+}
+
+impl LiveTurnPart {
+    fn any_running(&self) -> bool {
+        self.blocks.iter().any(|b| b.status == ToolStatus::Running)
+    }
+}
+
+/// The committed part of a turn: its prompt, its committed replies and its
+/// tool calls up to the first one still running. Everything after that (the
+/// running calls, live thinking, the "Thinking" shimmer, the streaming text,
+/// the metadata line) is the live part, drawn by [`live_turn_items`]; the
+/// two together are exactly the turn as one pass would draw it.
+fn append_turn_committed_items(
+    items: &mut Vec<RenderedLineItem>,
+    turn: &TranscriptTurn<'_>,
+    ctx: &RenderContext,
+    frame_count: u64,
+    accent: Color,
+) -> LiveTurnPart {
     let width = ctx.width;
     push_rendered_items(
         items,
@@ -1946,7 +2047,12 @@ fn append_turn_items(
         }
     }
 
-    for block in &turn.tool_blocks {
+    let first_running = turn
+        .tool_blocks
+        .iter()
+        .position(|b| b.status == ToolStatus::Running)
+        .unwrap_or(turn.tool_blocks.len());
+    for block in &turn.tool_blocks[..first_running] {
         let mut lines = Vec::new();
         render_tool_block_lines(&mut lines, block, frame_count);
         if !lines.is_empty() {
@@ -1957,54 +2063,8 @@ fn append_turn_items(
         }
     }
 
-    if turn.active && turn.live_thinking.is_some() {
-        sections.push((
-            SectionContent::Plain(render_live_thinking_lines(turn, frame_count, width)),
-            Some(turn.primary_message_index()),
-        ));
-    }
-
-    // Show a "Thinking" shimmer when the turn is active but no text or
-    // thinking content has arrived yet — gives visual feedback that the
-    // model is working (especially for providers without thinking support).
-    if turn.active
-        && turn.live_text.is_none()
-        && turn.live_thinking.is_none()
-        && turn
-            .tool_blocks
-            .iter()
-            .all(|b| b.status != ToolStatus::Running)
-    {
-        let mut spans = vec![Span::raw("  ")];
-        spans.extend(shimmer_spans("Thinking", frame_count));
-        sections.push((
-            SectionContent::Plain(vec![Line::from(spans)]),
-            Some(turn.primary_message_index()),
-        ));
-    }
-
-    if let Some(text) = turn.live_text {
-        let lines = render_transcript_live_text(text, width);
-        if !lines.is_empty() {
-            sections.push((
-                SectionContent::Plain(lines),
-                Some(turn.primary_message_index()),
-            ));
-        }
-    }
-
-    if !turn.active {
-        if let Some(meta_line) = render_transcript_assistant_meta(turn.metadata, accent) {
-            if turn.has_visible_assistant_content() {
-                sections.push((
-                    SectionContent::Plain(vec![meta_line]),
-                    Some(turn.primary_message_index()),
-                ));
-            }
-        }
-    }
-
-    if !sections.is_empty() {
+    let has_committed_sections = !sections.is_empty();
+    if has_committed_sections {
         push_blank_item(items);
         let total_sections = sections.len();
         for (index, (content, message_index)) in sections.into_iter().enumerate() {
@@ -2022,7 +2082,96 @@ fn append_turn_items(
         }
     }
 
-    push_blank_item(items);
+    // The heading of the committed replies, as `reasoning_heading` falls
+    // back to it when the live thinking has none.
+    let committed_heading = TranscriptTurn {
+        live_thinking: None,
+        live_text: None,
+        tool_blocks: Vec::new(),
+        assistant_messages: turn.assistant_messages.clone(),
+        ..*turn
+    }
+    .reasoning_heading();
+
+    LiveTurnPart {
+        blocks: turn.tool_blocks[first_running..].iter().map(|b| (*b).clone()).collect(),
+        primary_message_index: turn.primary_message_index(),
+        committed_heading,
+        meta_line: render_transcript_assistant_meta(turn.metadata, accent),
+        has_committed_content: !turn.assistant_messages.is_empty() || !turn.tool_blocks.is_empty(),
+    }
+}
+
+/// The live part of a turn (see [`append_turn_committed_items`]): its
+/// running tool calls, live thinking, the "Thinking" shimmer, the streaming
+/// text and, once the turn is no longer active, its metadata line. Its cost
+/// depends on the streaming text, never on the rest of the transcript.
+fn live_turn_items(
+    live: &LiveTurnPart,
+    live_text: Option<&str>,
+    live_thinking: Option<&str>,
+    active: bool,
+    frame_count: u64,
+    width: u16,
+) -> Vec<RenderedLineItem> {
+    let primary = Some(live.primary_message_index);
+    let mut sections: Vec<Vec<Line<'static>>> = Vec::new();
+    for block in &live.blocks {
+        let mut lines = Vec::new();
+        render_tool_block_lines(&mut lines, block, frame_count);
+        if !lines.is_empty() {
+            sections.push(lines);
+        }
+    }
+
+    if active {
+        if let Some(text) = live_thinking {
+            let heading = crate::transcript_turn::reasoning_heading(text)
+                .or_else(|| live.committed_heading.clone());
+            sections.push(render_live_thinking_lines(heading, text, frame_count, width));
+        }
+    }
+
+    // Show a "Thinking" shimmer when the turn is active but no text or
+    // thinking content has arrived yet — gives visual feedback that the
+    // model is working (especially for providers without thinking support).
+    if active && live_text.is_none() && live_thinking.is_none() && !live.any_running() {
+        let mut spans = vec![Span::raw("  ")];
+        spans.extend(shimmer_spans("Thinking", frame_count));
+        sections.push(vec![Line::from(spans)]);
+    }
+
+    if let Some(text) = live_text {
+        let lines = render_transcript_live_text(text, width);
+        if !lines.is_empty() {
+            sections.push(lines);
+        }
+    }
+
+    if !active {
+        if let Some(meta_line) = live.meta_line.clone() {
+            let has_visible = live.has_committed_content || live_text.is_some() || live_thinking.is_some();
+            if has_visible {
+                sections.push(vec![meta_line]);
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    if !sections.is_empty() {
+        // The separator after the committed sections, or the blank that
+        // opens the turn's sections when it has none: a blank either way.
+        push_blank_item(&mut items);
+        let total_sections = sections.len();
+        for (index, lines) in sections.into_iter().enumerate() {
+            push_rendered_items(&mut items, lines, primary, false);
+            if index + 1 < total_sections {
+                push_blank_item(&mut items);
+            }
+        }
+    }
+    push_blank_item(&mut items);
+    items
 }
 
 /// Append rendered items for the transcript messages in `[start, end)` to
@@ -2147,7 +2296,19 @@ fn build_view_items(
     items
 }
 
+/// The transcript's items as one list (tests compare it with a full build).
+#[cfg(test)]
 fn render_message_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
+    render_message_segments(app, width)
+        .iter()
+        .flat_map(|part| part.iter().cloned())
+        .collect()
+}
+
+/// The transcript's items as consecutive parts. Cached parts are shared
+/// (`Rc`), so a frame never copies the whole transcript: while streaming,
+/// only the live part of the live turn is built per frame.
+fn render_message_segments(app: &App, width: u16) -> Vec<Rc<Vec<RenderedLineItem>>> {
     let streaming =
         app.is_streaming || !app.streaming_text.is_empty() || !app.streaming_thinking.is_empty();
     let has_running_tool_blocks = app
@@ -2180,17 +2341,85 @@ fn render_message_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
             .filter(|c| c.key == full_key)
             .map(|c| c.lines.clone())
     }) {
-        return lines;
+        return vec![lines];
     }
 
-    let items = build_all_items(app, width);
+    let items = Rc::new(build_all_items(app, width));
     MESSAGE_LINES_CACHE.with(|cache| {
         *cache.borrow_mut() = Some(MessageLinesCache {
             key: full_key,
             lines: items.clone(),
         });
     });
-    items
+    vec![items]
+}
+
+/// A cheap signature of the tool blocks as drawn (no rendering).
+fn tool_blocks_key(blocks: &[ToolUseBlock]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    blocks.len().hash(&mut h);
+    for b in blocks {
+        b.id.hash(&mut h);
+        match b.status {
+            ToolStatus::Running => 0u8,
+            ToolStatus::Done => 1,
+            ToolStatus::Error => 2,
+        }
+        .hash(&mut h);
+        b.turn_index.hash(&mut h);
+        b.input_json.len().hash(&mut h);
+        b.output_preview.as_ref().map(String::len).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The committed items of a transcript whose last turn is live: every turn
+/// before it, the annotations at its start and its committed part; with the
+/// live part's inputs and the trailing annotations. `None` when there is no
+/// turn (nothing to split).
+fn build_committed_split(
+    app: &App,
+    view: &ConversationView<'_>,
+    width: u16,
+    frame_count: u64,
+) -> Option<(Vec<RenderedLineItem>, LiveTurnPart, Vec<RenderedLineItem>)> {
+    let tool_names = build_tool_names(view.messages);
+    let ctx = RenderContext {
+        width,
+        highlight: true,
+        show_thinking: false,
+        tool_names: &tool_names,
+        expanded_thinking: &app.thinking_expanded,
+    };
+    let turns = build_view_turns(view);
+    let last = turns.last()?;
+    let split_idx = last.user_index;
+    let mut turn_map = std::collections::HashMap::new();
+    for turn in &turns {
+        turn_map.insert(turn.user_index, turn);
+    }
+    let mut items = Vec::new();
+    build_message_items_range(
+        app, view, width, &ctx, &turn_map, 0, split_idx, false, frame_count, &mut items,
+    );
+    // The annotations the single pass draws before the live turn's prompt.
+    for ann in view.system_annotations.iter().filter(|ann| ann.after_index == split_idx) {
+        let mut lines = Vec::new();
+        render_system_annotation_lines(&mut lines, ann, width as usize);
+        push_rendered_items(&mut items, lines, None, false);
+    }
+    let live = append_turn_committed_items(&mut items, last, &ctx, frame_count, app.accent_color);
+    // The live turn runs to the end: the annotations after the last message
+    // follow it.
+    let total = view.messages.len();
+    let mut trailing = Vec::new();
+    for ann in view.system_annotations.iter().filter(|ann| ann.after_index == total) {
+        let mut lines = Vec::new();
+        render_system_annotation_lines(&mut lines, ann, width as usize);
+        push_rendered_items(&mut trailing, lines, None, false);
+    }
+    Some((items, live, trailing))
 }
 
 /// Render the transcript while there is live content on screen.
@@ -2202,92 +2431,61 @@ fn render_message_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
 /// tail. Because `build_message_items_range` splits the exact same linear pass
 /// at a turn boundary, `prefix ++ tail` is identical to `build_all_items` — no
 /// ghosting, no missing content.
-fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
-    let view = ConversationView::of_app(app);
-    let tool_names = build_tool_names(&app.messages);
-    let ctx = RenderContext {
+fn render_streaming_items(app: &App, width: u16) -> Vec<Rc<Vec<RenderedLineItem>>> {
+    // The committed part is keyed by identity and the drawn tool blocks
+    // (NOT by `transcript_version`, which bumps on every streaming token and
+    // would churn the entry away each frame, issue #222): during streaming
+    // it is served from cache every frame after the first, and only the live
+    // part of the live turn is built.
+    let key = CompletedMsgCacheKey {
         width,
-        highlight: true,
-        show_thinking: false,
-        tool_names: &tool_names,
-        expanded_thinking: &app.thinking_expanded,
-    };
-    let turns = build_view_turns(&view);
-
-    // The live tail is the last turn; its user index is the prefix boundary.
-    // Without a turn (e.g. tool-blocks-only welcome state) there is no stable
-    // prefix to reuse, so fall back to a full rebuild.
-    let split_idx = match turns.last() {
-        Some(last) => last.user_index,
-        None => return build_all_items(app, width),
-    };
-
-    let mut turn_map = std::collections::HashMap::new();
-    for turn in &turns {
-        turn_map.insert(turn.user_index, turn);
-    }
-
-    let total = app.messages.len();
-    let prefix_key = CompletedMsgCacheKey {
-        width,
-        prefix_len: split_idx,
+        prefix_len: 0,
         messages_ptr: app.messages.as_ptr() as usize,
-        messages_len: total,
+        messages_len: app.messages.len(),
         annotations_ptr: app.system_annotations.as_ptr() as usize,
         annotations_len: app.system_annotations.len(),
         thinking_expanded: thinking_expanded_key(&app.thinking_expanded),
+        tool_blocks: tool_blocks_key(&app.tool_use_blocks),
+        accent: app.accent_color,
     };
-
-    // Committed prefix: messages before the live turn. Stable across streaming
-    // deltas, so keyed by identity (not `transcript_version`) and served from
-    // cache every frame after the first. The cached prefix does NOT include the
-    // welcome banner, so the entry stays byte-identical to the non-streaming
-    // build's committed range.
-    let prefix = if let Some(lines) = COMPLETED_MSG_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .filter(|c| c.key == prefix_key)
-            .map(|c| c.lines.clone())
-    }) {
-        record_prefix_cache_hit();
-        lines
-    } else {
-        record_prefix_cache_miss();
-        let mut prefix = Vec::new();
-        build_message_items_range(
-            app,
-            &view,
-            width,
-            &ctx,
-            &turn_map,
-            0,
-            split_idx,
-            false,
-            app.frame_count,
-            &mut prefix,
-        );
-        COMPLETED_MSG_CACHE.with(|cache| {
-            *cache.borrow_mut() = Some(CompletedMsgCache {
-                key: prefix_key,
-                lines: prefix.clone(),
-            });
-        });
-        prefix
+    let cached = COMPLETED_MSG_CACHE.with(|cache| {
+        cache.borrow().as_ref().filter(|c| c.key == key).cloned()
+    });
+    let entry = match cached {
+        Some(entry) => {
+            record_prefix_cache_hit();
+            entry
+        }
+        None => {
+            record_prefix_cache_miss();
+            // Without a turn (e.g. tool-blocks-only welcome state) there is no
+            // stable part to reuse: a full rebuild.
+            let Some((lines, live, trailing)) =
+                build_committed_split(app, &ConversationView::of_app(app), width, app.frame_count)
+            else {
+                return vec![Rc::new(build_all_items(app, width))];
+            };
+            let entry = CompletedMsgCache {
+                key,
+                lines: Rc::new(lines),
+                live: Rc::new(live),
+                trailing: Rc::new(trailing),
+            };
+            COMPLETED_MSG_CACHE.with(|cache| *cache.borrow_mut() = Some(entry.clone()));
+            entry
+        }
     };
 
     // The welcome banner leads the transcript and scrolls away with content
-    // (issue #310). Prepended here, outside the committed-prefix cache, so
-    // banner ++ prefix ++ tail stays byte-identical to `build_all_items`.
-    let mut items = Vec::new();
-    push_rendered_items(&mut items, welcome_banner_lines(app, width), None, false);
-    items.extend(prefix);
-
-    // Live tail: the actively-streaming turn, rebuilt fresh every frame.
-    build_message_items_range(
-        app, &view, width, &ctx, &turn_map, split_idx, total, true, app.frame_count, &mut items,
-    );
-    items
+    // (issue #310); it is drawn outside the cache, so banner ++ committed ++
+    // live ++ trailing stays identical to `build_all_items`.
+    let mut banner = Vec::new();
+    push_rendered_items(&mut banner, welcome_banner_lines(app, width), None, false);
+    let live_text = Some(app.streaming_text.as_str()).filter(|t| !t.is_empty());
+    let live_thinking = Some(app.streaming_thinking.as_str()).filter(|t| !t.is_empty());
+    let active = app.is_streaming || entry.live.any_running();
+    let live = live_turn_items(&entry.live, live_text, live_thinking, active, app.frame_count, width);
+    vec![Rc::new(banner), entry.lines, Rc::new(live), entry.trailing]
 }
 
 // â”€â”€ Welcome / startup screen â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -5252,5 +5450,168 @@ mod keyboard_selection_highlight_tests {
             terminal.backend().buffer()[(1, 1)].bg,
             Color::Rgb(200, 200, 200)
         );
+    }
+}
+
+/// Residual pass FW-1 timing for the main conversation (release build,
+/// `--ignored`): a ~2 MiB transcript, the main turn streaming text (a delta
+/// between every two frames), ms per frame.
+#[cfg(test)]
+mod main_streaming_timing {
+    use super::*;
+    use crate::app::App;
+    use claurst_core::config::Config;
+    use claurst_core::cost::CostTracker;
+    use claurst_core::types::Message;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    #[ignore]
+    fn main_view_streaming_render_timing() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        let reply = "Here is what I found in the parser:\n\n- `parse_expr` handles **binary** operators\n- precedence climbing in `climb()`\n\n```rust\nfn climb(&mut self, min: u8) -> Expr { example() }\n```\n".repeat(18);
+        let mut bytes = 0;
+        for turn in 0..640 {
+            let prompt = format!("step {turn}: keep going");
+            bytes += prompt.len() + reply.len();
+            app.messages.push(Message::user(prompt));
+            app.messages.push(Message::assistant(reply.clone()));
+        }
+        app.messages.push(Message::user("one more step"));
+        app.is_streaming = true;
+        let mut terminal = Terminal::new(TestBackend::new(150, 46)).unwrap();
+        terminal.draw(|f| render_app(f, &app)).unwrap();
+        let frames = 60;
+        let started = std::time::Instant::now();
+        for i in 0..frames {
+            app.streaming_text.push_str(&format!("token {i} of the streamed reply, "));
+            app.invalidate_transcript();
+            app.frame_count += 1;
+            terminal.draw(|f| render_app(f, &app)).unwrap();
+        }
+        let per_frame = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!(
+            "MAIN-VIEW-STREAMING-TIMING transcript_bytes={bytes} streaming_frame_ms={per_frame:.3} frames={frames}"
+        );
+    }
+}
+
+/// Residual pass FW-2: the main conversation pins the turn header (the
+/// user's prompt) over the first row when scrolled into a long turn, as
+/// stock claurst's VirtualList does over the full list.
+#[cfg(test)]
+mod sticky_header_tests {
+    use super::*;
+    use crate::app::App;
+    use claurst_core::config::Config;
+    use claurst_core::cost::CostTracker;
+    use claurst_core::types::Message;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect()
+    }
+
+    fn long_turn_app() -> App {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.messages.push(Message::user("an earlier question"));
+        app.messages.push(Message::assistant("an earlier answer"));
+        app.messages.push(Message::user("the sticky main prompt"));
+        let long: String = (0..120).map(|i| format!("row {i} of a long answer\n\n")).collect();
+        app.messages.push(Message::assistant(long));
+        app
+    }
+
+    #[test]
+    fn the_turn_header_is_pinned_when_scrolled_into_a_long_turn() {
+        let mut app = long_turn_app();
+        app.auto_scroll = false;
+        app.scroll_offset = 60;
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render_app(f, &app)).unwrap();
+        let area = app.last_msg_area.get();
+        let rows = rows(&terminal);
+        // The pinned row is the turn's header item, the first line of its
+        // prompt block (the quote bar), as stock pins it.
+        let header = flatten_line_text(
+            &render_transcript_user_message(&Message::user("the sticky main prompt"), None, area.width)[0],
+        );
+        let pinned = |rows: &[String]| rows[area.y as usize].trim_end().to_string();
+        assert_eq!(pinned(&rows), header.trim_end(), "row 0 is the turn header:\n{}", rows.join("\n"));
+        assert!(rows[area.y as usize + 1].contains("of a long answer"), "the reply goes on below it");
+        // At the bottom (auto scroll) the header is far above: still pinned.
+        app.auto_scroll = true;
+        terminal.draw(|f| render_app(f, &app)).unwrap();
+        let rows = self::rows(&terminal);
+        assert_eq!(pinned(&rows), header.trim_end(), "{}", rows.join("\n"));
+    }
+
+    #[test]
+    fn no_header_is_pinned_at_the_top_of_the_transcript() {
+        let mut app = long_turn_app();
+        app.auto_scroll = false;
+        app.scroll_offset = usize::MAX / 2; // clamped to the very top
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render_app(f, &app)).unwrap();
+        let rows = rows(&terminal);
+        let pinned = rows.iter().filter(|r| r.contains("the sticky main prompt")).count();
+        assert!(pinned <= 1, "the header is not drawn twice:\n{}", rows.join("\n"));
+        assert!(
+            !rows[app.last_msg_area.get().y as usize].contains("the sticky main prompt"),
+            "at the top nothing is pinned over the first row"
+        );
+    }
+
+    /// The main conversation streaming: frames serve the committed part
+    /// from cache (no rebuild per delta) and match a full rebuild.
+    #[test]
+    fn main_streaming_frames_reuse_the_committed_part_of_the_live_turn() {
+        let mut app = long_turn_app();
+        app.messages.push(Message::user("live prompt"));
+        app.is_streaming = true;
+        app.tool_use_blocks.push(crate::app::ToolUseBlock {
+            id: "t-done".into(),
+            name: "Bash".into(),
+            turn_index: None,
+            status: crate::app::ToolStatus::Done,
+            output_preview: Some("ok".into()),
+            input_json: r#"{"command":"ls"}"#.into(),
+        });
+        reset_render_caches();
+        let first = render_message_items(&app, 100);
+        for i in 0..5 {
+            app.streaming_text.push_str(&format!("delta{i} "));
+            app.invalidate_transcript();
+            let items = render_message_items(&app, 100);
+            let full = build_all_items(&app, 100);
+            let sig = |v: &[RenderedLineItem]| v.iter().map(|i| (i.search_text.clone(), i.is_header, i.message_index)).collect::<Vec<_>>();
+            assert_eq!(sig(&items), sig(&full), "frame {i} matches a full build");
+        }
+        let (hits, misses) = prefix_cache_counts();
+        assert_eq!((hits, misses), (5, 1), "one build, then served from cache");
+        assert!(!first.is_empty());
+        // A running tool call: drawn live (no rebuild while it runs).
+        app.tool_use_blocks.push(crate::app::ToolUseBlock {
+            id: "t-run".into(),
+            name: "Bash".into(),
+            turn_index: None,
+            status: crate::app::ToolStatus::Running,
+            output_preview: None,
+            input_json: r#"{"command":"sleep 5"}"#.into(),
+        });
+        let _ = render_message_items(&app, 100);
+        app.frame_count += 7;
+        let items = render_message_items(&app, 100);
+        let full = build_all_items(&app, 100);
+        assert_eq!(
+            items.iter().map(|i| i.search_text.clone()).collect::<Vec<_>>(),
+            full.iter().map(|i| i.search_text.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(prefix_cache_counts(), (6, 2));
     }
 }

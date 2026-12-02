@@ -354,6 +354,9 @@ pub struct AgentTranscript {
     state: Mutex<TranscriptState>,
     /// Bumped on every change, so a view can tell when to redraw.
     version: AtomicU64,
+    /// Bumped on every change except streaming text, streaming thinking
+    /// and the status line: what a view caches its rendered conversation by.
+    committed_version: AtomicU64,
 }
 
 impl AgentTranscript {
@@ -372,11 +375,36 @@ impl AgentTranscript {
         self.version.load(Ordering::Relaxed)
     }
 
+    /// Changes to the committed content (messages, tool calls, notes, run
+    /// state) so far (monotonic). Streaming text, streaming thinking and
+    /// the status line do not count, so a view can keep its rendered
+    /// conversation while the agent streams.
+    pub fn committed_version(&self) -> u64 {
+        self.committed_version.load(Ordering::Relaxed)
+    }
+
     fn change(&self, f: impl FnOnce(&mut TranscriptState)) {
         let mut state = self.state.lock();
         f(&mut state);
         state.enforce_bound();
         drop(state);
+        self.committed_version.fetch_add(1, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A change of the live part only (streaming text or thinking, the
+    /// status line). It counts as committed when keeping the bound dropped
+    /// committed content.
+    fn change_live(&self, f: impl FnOnce(&mut TranscriptState)) {
+        let mut state = self.state.lock();
+        let dropped = (state.dropped_turns, state.dropped_steps);
+        f(&mut state);
+        state.enforce_bound();
+        let committed_changed = (state.dropped_turns, state.dropped_steps) != dropped;
+        drop(state);
+        if committed_changed {
+            self.committed_version.fetch_add(1, Ordering::Relaxed);
+        }
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -441,10 +469,10 @@ impl AgentTranscript {
             QueryEvent::Stream(AnthropicStreamEvent::ContentBlockDelta { delta, .. }) => {
                 match delta {
                     ContentDelta::TextDelta { text } => {
-                        self.change(|s| s.streaming_text.push_str(text))
+                        self.change_live(|s| s.streaming_text.push_str(text))
                     }
                     ContentDelta::ThinkingDelta { thinking } => {
-                        self.change(|s| s.streaming_thinking.push_str(thinking))
+                        self.change_live(|s| s.streaming_thinking.push_str(thinking))
                     }
                     ContentDelta::InputJsonDelta { .. } | ContentDelta::SignatureDelta { .. } => {}
                 }
@@ -547,7 +575,7 @@ impl AgentTranscript {
             }
             QueryEvent::Status(text) => {
                 let text = cap(text, 512);
-                self.change(|s| s.status = Some(text));
+                self.change_live(|s| s.status = Some(text));
             }
             QueryEvent::Error(text) => {
                 let text = cap(text, 512);
@@ -859,5 +887,33 @@ mod tests {
         let notes: Vec<(&str, NoteKind)> = s.notes.iter().map(|n| (n.text.as_str(), n.kind)).collect();
         assert_eq!(notes, [("retrying 1/3: 529", NoteKind::Warning), ("HTTP 500", NoteKind::Error)]);
         assert_eq!(t.version(), version, "ignored events do not bump the version");
+    }
+
+    /// Residual pass FW-1: streaming text, streaming thinking and the status
+    /// line bump the version (a view redraws) but not the committed version
+    /// (a view keeps its rendered conversation); committed changes bump both.
+    #[test]
+    fn streaming_does_not_change_the_committed_version() {
+        let t = AgentTranscript::new();
+        t.push_user("go");
+        let (version, committed) = (t.version(), t.committed_version());
+        t.apply(&text_delta("streaming "));
+        t.apply(&text_delta("more"));
+        t.apply(&QueryEvent::Status("✳ Working…".into()));
+        assert!(t.version() > version, "a view still redraws");
+        assert_eq!(t.committed_version(), committed, "the committed part did not change");
+        t.apply(&QueryEvent::ToolStart {
+            tool_name: "Bash".into(),
+            tool_id: "c1".into(),
+            input_json: "{}".into(),
+        });
+        assert!(t.committed_version() > committed, "a tool call is committed content");
+        let committed = t.committed_version();
+        t.apply(&QueryEvent::TurnComplete {
+            turn: 1,
+            stop_reason: "end_turn".into(),
+            usage: None,
+        });
+        assert!(t.committed_version() > committed, "the flushed reply is committed");
     }
 }

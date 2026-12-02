@@ -1373,6 +1373,110 @@ finished".into(),
         );
     }
 
+    fn stream_delta(text: &str) -> QueryEvent {
+        QueryEvent::Stream(AnthropicStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: ContentDelta::TextDelta { text: text.into() },
+        })
+    }
+
+    /// Residual pass FW-1 timing (release build, `--ignored`): ms per frame
+    /// for the agent view of a ~2 MiB transcript while the agent STREAMS
+    /// text (a delta between every two frames).
+    #[test]
+    #[ignore]
+    fn agent_view_streaming_render_timing() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "stream-timing", "streaming agent", AgentKind::Background);
+        big_transcript(session.transcript());
+        session.transcript().on_running();
+        let bytes = session.transcript().lock().bytes();
+        open_first_row(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(150, 46)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let frames = 60;
+        let started = std::time::Instant::now();
+        for i in 0..frames {
+            feed(session.transcript(), vec![stream_delta(&format!("token {i} of the streamed reply, "))]);
+            app.frame_count += 1;
+            terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        }
+        let per_frame = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!(
+            "AGENT-VIEW-STREAMING-TIMING transcript_bytes={bytes} streaming_frame_ms={per_frame:.3} frames={frames}"
+        );
+    }
+    /// Residual pass FW-1: while the agent streams text, frames do not
+    /// rebuild the committed body; the streamed text still shows at once.
+    #[test]
+    fn a_streaming_agent_view_does_not_rebuild_its_committed_body() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "stream1", "streaming viewer", AgentKind::Background);
+        session.transcript().on_running();
+        feed(session.transcript(), vec![QueryEvent::MessageCommitted(Message::assistant("first committed reply"))]);
+        open_first_row(&mut app);
+        let builds = || crate::render::AGENT_VIEW_BUILDS.with(|n| n.get());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let before = builds();
+        for i in 0..10 {
+            feed(session.transcript(), vec![stream_delta(&format!("chunk{i} "))]);
+            app.frame_count += 1;
+            terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        }
+        assert_eq!(builds(), before, "streaming text never rebuilds the committed body");
+        let screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("chunk9"), "the streamed text is drawn live:\n{screen}");
+        assert!(screen.contains("first committed reply"), "{screen}");
+        // A committed change (a tool call starts) rebuilds once.
+        feed(
+            session.transcript(),
+            vec![QueryEvent::ToolStart {
+                tool_name: "Bash".into(),
+                tool_id: "s-1".into(),
+                input_json: r#"{"command":"ls"}"#.into(),
+            }],
+        );
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        assert_eq!(builds(), before + 1);
+    }
+
+    /// Residual pass FW-2: scrolled into the middle of a long turn, the
+    /// agent view pins that turn's prompt (its header) over the first row,
+    /// as stock claurst does.
+    #[test]
+    fn the_agent_view_pins_the_turn_header_when_scrolled_into_a_turn() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "sticky1", "sticky viewer", AgentKind::Background);
+        session.transcript().push_user("the sticky prompt of this turn");
+        let long: String = (0..120).map(|i| format!("line {i} of a long reply\n\n")).collect();
+        feed(session.transcript(), vec![QueryEvent::MessageCommitted(Message::assistant(long))]);
+        open_first_row(&mut app);
+        app.auto_scroll = false;
+        app.scroll_offset = 60;
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let area = app.last_msg_area.get();
+        let rows = buffer_lines(terminal.backend().buffer());
+        let first = rows[area.y as usize].trim_end().to_string();
+        // The turn's header item: the first line of its prompt block.
+        let header: String = crate::messages::render_transcript_user_message(
+            &Message::user("the sticky prompt of this turn"),
+            None,
+            area.width,
+        )[0]
+        .spans
+        .iter()
+        .map(|s| s.content.to_string())
+        .collect();
+        assert_eq!(first, header.trim_end(), "row 0 is the turn header:\n{}", rows.join("\n"));
+        let below = &rows[area.y as usize + 1..area.y as usize + 4];
+        assert!(below.iter().any(|r| r.contains("of a long reply")), "the reply goes on below it: {below:?}");
+    }
+
     #[test]
     fn command_names() {
         assert_eq!(command_name("/compact"), Some("compact"));
