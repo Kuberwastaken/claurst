@@ -45,9 +45,16 @@ pub const HISTORY_CAPACITY: usize = 100;
 /// Of the [`HISTORY_CAPACITY`] pruned agents, the newest this many keep
 /// their handles (transcript, session, messenger), so `/tasks` can still open
 /// their conversation and a message can resume them. Older history rows keep
-/// only their summary, which bounds the memory the history holds (each
-/// transcript is itself bounded).
+/// only their summary. Handles are also dropped, oldest first, once the
+/// kept rows together hold more than [`HISTORY_HANDLES_MAX_BYTES`].
 pub const HISTORY_WITH_HANDLES: usize = 16;
+
+/// What history rows that keep their handles may hold in total: the kept
+/// agents' model histories and transcripts (see
+/// [`AgentMessenger::retained_bytes`]). Rows past it, oldest first, keep only
+/// their summary (they can no longer be opened or resumed from `/tasks`).
+/// A single agent bigger than this keeps no handles once it leaves the panel.
+pub const HISTORY_HANDLES_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Source of run generations (see [`AgentEntry::generation`]); unique for
 /// the process, so a re-registered entry never reuses an old generation.
@@ -189,6 +196,13 @@ pub trait AgentMessenger: Send + Sync {
     /// Send `text` to the agent. `Ok` describes how it was delivered;
     /// `Err` says why nothing was sent.
     fn send_message(&self, text: &str) -> Result<String, String>;
+
+    /// About how many bytes the agent's kept conversation holds (its model
+    /// history and transcript); used to bound the history of agents that
+    /// left the panel ([`HISTORY_HANDLES_MAX_BYTES`]). Default: 0.
+    fn retained_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Live control handles for one agent. The registry stores them and hands
@@ -350,7 +364,7 @@ pub struct AgentRegistry {
     entries: RwLock<HashMap<String, AgentEntry>>,
     /// Finished agents pruned from `entries`, newest first (see
     /// [`HISTORY_CAPACITY`]).
-    history: RwLock<std::collections::VecDeque<AgentEntry>>,
+    history: RwLock<std::collections::VecDeque<(AgentEntry, usize)>>,
     events: broadcast::Sender<AgentRegistryEvent>,
     retention: Duration,
 }
@@ -414,7 +428,7 @@ impl AgentRegistry {
         self.prune_expired(now);
         let id = spec.id.clone();
         // Live again (e.g. a pruned agent resumed): no longer history.
-        self.history.write().retain(|e| e.id != id);
+        self.history.write().retain(|(e, _)| e.id != id);
         // Ids are unique (UUIDs, `agent-<i>@<team>` with unique team
         // names); should one be reused, the old entry is announced as
         // removed so subscribers do not keep a stale row.
@@ -742,14 +756,37 @@ impl AgentRegistry {
             expired.iter().filter_map(|id| entries.remove(id)).collect()
         };
         if !removed.is_empty() {
+            // Sizes are measured once, outside the history lock.
+            let sized: Vec<(AgentEntry, usize)> = removed
+                .iter()
+                .map(|entry| {
+                    let bytes = entry
+                        .handles
+                        .messenger
+                        .as_ref()
+                        .map(|m| m.retained_bytes())
+                        .unwrap_or(0);
+                    (entry.clone(), bytes)
+                })
+                .collect();
             let mut history = self.history.write();
-            for entry in &removed {
-                history.retain(|e| e.id != entry.id);
-                history.push_front(entry.clone());
+            for (entry, bytes) in sized {
+                history.retain(|(e, _)| e.id != entry.id);
+                history.push_front((entry, bytes));
             }
             history.truncate(HISTORY_CAPACITY);
-            for old in history.iter_mut().skip(HISTORY_WITH_HANDLES) {
-                old.handles = AgentHandles::default();
+            // Newest first: handles while both the count and the byte budget
+            // allow; summaries only after that.
+            let mut kept_bytes = 0usize;
+            for (index, (old, bytes)) in history.iter_mut().enumerate() {
+                let fits = index < HISTORY_WITH_HANDLES
+                    && kept_bytes.saturating_add(*bytes) <= HISTORY_HANDLES_MAX_BYTES;
+                if fits {
+                    kept_bytes += *bytes;
+                } else {
+                    old.handles = AgentHandles::default();
+                    *bytes = 0;
+                }
             }
         }
         for entry in &removed {
@@ -824,8 +861,8 @@ impl AgentRegistry {
         self.history
             .read()
             .iter()
-            .find(|e| e.id == id)
-            .map(|e| e.handles.clone())
+            .find(|(e, _)| e.id == id)
+            .map(|(e, _)| e.handles.clone())
     }
 
     /// The agent's input-queue handle, downcast to its concrete type.
@@ -869,7 +906,7 @@ impl AgentRegistry {
     /// Finished agents that left the live registry (pruned after their
     /// retention), newest first. Bounded by [`HISTORY_CAPACITY`].
     pub fn history(&self) -> Vec<AgentEntry> {
-        self.history.read().iter().cloned().collect()
+        self.history.read().iter().map(|(e, _)| e.clone()).collect()
     }
 
     /// Every agent the session knows: the live registry (running, and
@@ -885,7 +922,13 @@ impl AgentRegistry {
     /// Look up a live entry, else a history row.
     pub fn get_known(&self, id: &str) -> Option<AgentEntry> {
         self.get(id)
-            .or_else(|| self.history.read().iter().find(|e| e.id == id).cloned())
+            .or_else(|| {
+                self.history
+                    .read()
+                    .iter()
+                    .find(|(e, _)| e.id == id)
+                    .map(|(e, _)| e.clone())
+            })
     }
 
     /// Remove a history row (the user dismissed it in `/tasks`). Returns
@@ -894,7 +937,7 @@ impl AgentRegistry {
         let removed = {
             let mut history = self.history.write();
             let before = history.len();
-            history.retain(|e| e.id != id);
+            history.retain(|(e, _)| e.id != id);
             history.len() != before
         };
         if removed {
@@ -1448,6 +1491,48 @@ mod tests {
         let with_handles = history.iter().filter(|e| e.handles.session.is_some()).count();
         assert_eq!(with_handles, HISTORY_WITH_HANDLES);
         assert!(history[..HISTORY_WITH_HANDLES].iter().all(|e| e.handles.session.is_some()));
+    }
+
+    /// Fix round 1 (review finding 10): rows that keep their handles are
+    /// bounded by bytes too, newest first.
+    #[test]
+    fn history_handles_are_bounded_by_bytes() {
+        struct Sized(usize);
+        impl AgentMessenger for Sized {
+            fn send_message(&self, _text: &str) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn retained_bytes(&self) -> usize {
+                self.0
+            }
+        }
+        let r = reg();
+        let mb = 1024 * 1024;
+        // Oldest to newest: 3 MiB, 3 MiB, 3 MiB, 1 MiB, then one bigger than
+        // the whole budget.
+        for (i, size) in [3 * mb, 3 * mb, 3 * mb, mb, HISTORY_HANDLES_MAX_BYTES + 1].iter().enumerate() {
+            let id = format!("b{i}");
+            let at = t0() + Duration::seconds(i as i64);
+            r.register_at(AgentSpec::new(id.clone(), "x", AgentKind::Background), CostTracker::new(), at);
+            r.set_messenger(&id, Arc::new(Sized(*size)));
+            r.finish_at(&id, AgentStatus::Done, None, at);
+            r.prune_expired(at + DEFAULT_RETENTION + Duration::seconds(1));
+        }
+        let kept: Vec<(String, bool)> = r
+            .history()
+            .into_iter()
+            .map(|e| (e.id, e.handles.messenger.is_some()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("b4".to_string(), false), // alone over the budget
+                ("b3".to_string(), true),  // 1 MiB kept
+                ("b2".to_string(), true),  // 4 MiB kept
+                ("b1".to_string(), true),  // 7 MiB kept
+                ("b0".to_string(), false), // would make 10 MiB
+            ]
+        );
     }
 
     #[test]

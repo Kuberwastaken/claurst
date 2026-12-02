@@ -636,6 +636,24 @@ impl AgentMessenger for SessionMessenger {
             Delivery::Refused(reason) => Err(reason),
         }
     }
+
+    /// The model history (as sent to the model) plus the display
+    /// transcript. A running agent's history is locked by its loop; it
+    /// counts as 0 then (this is only asked once the agent has ended).
+    fn retained_bytes(&self) -> usize {
+        let history: usize = self
+            .0
+            .history
+            .try_lock()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
+                    .sum()
+            })
+            .unwrap_or(0);
+        history + self.0.transcript.lock().bytes()
+    }
 }
 
 /// Clears `running` if a run's future is dropped before it ended normally,
