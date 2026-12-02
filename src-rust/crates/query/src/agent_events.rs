@@ -187,14 +187,21 @@ pub fn apply_query_event(
     }
 }
 
-/// Consume `rx` until it closes or `stop` fires; after `stop`, drain what is
-/// already queued and exit (a clone of the sender kept alive elsewhere must
-/// not keep the forwarder, and so `AgentRun::finish`, waiting forever).
+/// What the forwarder publishes after its final drain: `Some` carries the
+/// `Finished` event of a run dropped without `finish`, so that event is
+/// the last one on the bus for the agent.
+type StopSignal = Option<AgentEvent>;
+
+/// Consume `rx` until `stop` fires; then drain what is already queued,
+/// publish the signal's `Finished` event (if any) and exit. A clone of the
+/// sender kept alive elsewhere cannot keep the forwarder (and so
+/// `AgentRun::finish`) waiting forever. If `rx` closes first, the forwarder
+/// still waits for `stop`, so a `Finished` event sent on drop is never lost.
 async fn forward_events(
     registry: Arc<AgentRegistry>,
     agent_id: String,
     mut rx: mpsc::UnboundedReceiver<QueryEvent>,
-    mut stop: oneshot::Receiver<()>,
+    mut stop: oneshot::Receiver<StopSignal>,
 ) {
     let mut state = ProgressState::default();
     let handle = |event: QueryEvent, state: &mut ProgressState| {
@@ -209,11 +216,19 @@ async fn forward_events(
             biased;
             event = rx.recv() => match event {
                 Some(event) => handle(event, &mut state),
-                None => return,
+                None => {
+                    if let Ok(Some(finished)) = (&mut stop).await {
+                        publish_agent_event(finished);
+                    }
+                    return;
+                }
             },
-            _ = &mut stop => {
+            signal = &mut stop => {
                 while let Ok(event) = rx.try_recv() {
                     handle(event, &mut state);
+                }
+                if let Ok(Some(finished)) = signal {
+                    publish_agent_event(finished);
                 }
                 return;
             }
@@ -228,8 +243,12 @@ pub struct AgentRun {
     registry: Arc<AgentRegistry>,
     cost_tracker: Arc<CostTracker>,
     event_tx: Option<mpsc::UnboundedSender<QueryEvent>>,
-    stop_tx: Option<oneshot::Sender<()>>,
+    stop_tx: Option<oneshot::Sender<StopSignal>>,
     forwarder: Option<JoinHandle<()>>,
+    /// The end `finish` is recording; used if the run is dropped while
+    /// `finish` awaits the forwarder, so a completed run is not recorded
+    /// as stopped.
+    pending: Option<(AgentStatus, String)>,
     finished: bool,
 }
 
@@ -266,6 +285,7 @@ impl AgentRun {
             event_tx: Some(event_tx),
             stop_tx: Some(stop_tx),
             forwarder: Some(forwarder),
+            pending: None,
             finished: false,
         }
     }
@@ -294,9 +314,10 @@ impl AgentRun {
     /// Returns `false` when it had already been marked ended elsewhere (the
     /// first end wins).
     pub async fn finish(mut self, status: AgentStatus, result: &str) -> bool {
+        self.pending = Some((status.clone(), result.to_string()));
         self.event_tx = None;
         if let Some(stop) = self.stop_tx.take() {
-            let _ = stop.send(());
+            let _ = stop.send(None);
         }
         if let Some(forwarder) = self.forwarder.take() {
             let _ = forwarder.await;
@@ -320,22 +341,39 @@ impl AgentRun {
 
 impl Drop for AgentRun {
     /// A run dropped without `finish` (its future was cancelled, e.g. by
-    /// TeamDelete) is marked stopped so it cannot stay "running" forever.
+    /// TeamDelete or a parent cancel) is marked stopped at once so it cannot
+    /// stay "running" forever; dropped while `finish` was already recording
+    /// an end, that end is kept. The forwarder publishes `Finished` after
+    /// its final drain, so it stays the agent's last bus event.
     fn drop(&mut self) {
         if self.finished {
             return;
         }
-        if let Some(stop) = self.stop_tx.take() {
-            let _ = stop.send(());
-        }
-        if self.registry.finish(&self.id, AgentStatus::Stopped, None) {
-            publish_agent_event(AgentEvent {
-                agent_id: self.id.clone(),
-                kind: AgentEventKind::Finished {
-                    status: AgentStatus::Stopped,
-                    result: String::new(),
-                },
-            });
+        let (status, result) = self
+            .pending
+            .take()
+            .unwrap_or((AgentStatus::Stopped, String::new()));
+        let marked = self
+            .registry
+            .finish(&self.id, status.clone(), result_preview(&result));
+        let finished = marked.then(|| AgentEvent {
+            agent_id: self.id.clone(),
+            kind: AgentEventKind::Finished { status, result },
+        });
+        match self.stop_tx.take() {
+            Some(stop) => {
+                // The forwarder is gone only if its task died; publish here.
+                if let Err(Some(event)) = stop.send(finished) {
+                    publish_agent_event(event);
+                }
+            }
+            // `finish` already signalled the forwarder and was dropped while
+            // waiting for it: publish directly.
+            None => {
+                if let Some(event) = finished {
+                    publish_agent_event(event);
+                }
+            }
         }
     }
 }
@@ -482,6 +520,85 @@ mod tests {
         r.finish("ext", AgentStatus::Stopped, None);
         assert!(!run.finish(AgentStatus::Done, "late").await);
         assert_eq!(r.get("ext").unwrap().status, AgentStatus::Stopped);
+    }
+
+    /// Collect this agent's bus events until its `Finished` arrives.
+    async fn bus_events_until_finished(
+        bus: &mut broadcast::Receiver<AgentEvent>,
+        id: &str,
+    ) -> Vec<AgentEventKind> {
+        let mut mine = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), bus.recv())
+                .await
+                .expect("Finished must arrive")
+                .expect("bus open");
+            if ev.agent_id != id {
+                continue;
+            }
+            let done = matches!(ev.kind, AgentEventKind::Finished { .. });
+            mine.push(ev.kind);
+            if done {
+                return mine;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_run_publishes_finished_after_its_queued_events() {
+        let r = registry();
+        let mut bus = subscribe_agent_events();
+        let run = AgentRun::start(
+            r.clone(),
+            AgentSpec::new("drop-order", "x", AgentKind::Team).team("t"),
+            CostTracker::new(),
+        );
+        let tx = run.event_sender().unwrap();
+        tx.send(tool_start("t1", "Read")).unwrap();
+        tx.send(tool_end("t1", "Read")).unwrap();
+        tx.send(QueryEvent::MessageCommitted(Message::assistant("x"))).unwrap();
+        drop(run);
+        drop(tx);
+        // Marked stopped immediately, before the forwarder runs.
+        assert_eq!(r.get("drop-order").unwrap().status, AgentStatus::Stopped);
+        let mine = bus_events_until_finished(&mut bus, "drop-order").await;
+        let names: Vec<&str> = mine
+            .iter()
+            .map(|k| match k {
+                AgentEventKind::Started { .. } => "started",
+                AgentEventKind::Query(QueryEvent::ToolStart { .. }) => "tool_start",
+                AgentEventKind::Query(QueryEvent::ToolEnd { .. }) => "tool_end",
+                AgentEventKind::Query(QueryEvent::MessageCommitted(_)) => "committed",
+                AgentEventKind::Finished { status: AgentStatus::Stopped, .. } => "finished",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(names, ["started", "tool_start", "tool_end", "committed", "finished"]);
+    }
+
+    /// Dropped while `finish` waits for the forwarder (e.g. a parent cancel
+    /// lands during cleanup): the end `finish` was recording is kept.
+    #[tokio::test]
+    async fn drop_during_finish_keeps_the_recorded_end() {
+        use futures::FutureExt;
+        let r = registry();
+        let mut bus = subscribe_agent_events();
+        let run = AgentRun::start(
+            r.clone(),
+            AgentSpec::new("mid-finish", "x", AgentKind::Sync),
+            CostTracker::new(),
+        );
+        // One poll records the end and signals the forwarder, which has not
+        // run yet on this single-threaded runtime; then the future is dropped.
+        assert!(run.finish(AgentStatus::Done, "all good").now_or_never().is_none());
+        let e = r.get("mid-finish").unwrap();
+        assert_eq!(e.status, AgentStatus::Done, "not Stopped");
+        assert_eq!(e.result_preview.as_deref(), Some("all good"));
+        let mine = bus_events_until_finished(&mut bus, "mid-finish").await;
+        assert!(matches!(
+            mine.last(),
+            Some(AgentEventKind::Finished { status: AgentStatus::Done, result }) if result == "all good"
+        ));
     }
 
     #[test]

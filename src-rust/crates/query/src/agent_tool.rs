@@ -585,12 +585,16 @@ impl Tool for AgentTool {
         )
         .await;
 
+        // Record the end before the cleanup await: a parent cancel that
+        // drops this future during cleanup must not turn a finished run
+        // into a stopped one.
+        run.finish(status_for_outcome(&outcome), &format_outcome(&outcome))
+            .await;
+
         // Cleanup worktree if one was created.
         if let (Some(root), Some(wt)) = (git_root, worktree_path) {
             remove_worktree(&root, &wt).await;
         }
-        run.finish(status_for_outcome(&outcome), &format_outcome(&outcome))
-            .await;
 
         match outcome {
             QueryOutcome::EndTurn { message, usage } => {
