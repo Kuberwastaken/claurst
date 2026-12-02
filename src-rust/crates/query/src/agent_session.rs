@@ -117,6 +117,19 @@ struct SessionState {
     /// Messages sent while the run was being stopped; they start a resume
     /// once the run has ended.
     after_stop: Vec<String>,
+    /// The last run's future was dropped before it recorded its end (a
+    /// parent cancel while it was ending): its end lands later, so a resume
+    /// must take the still-running entry over (`adopt_with_cancel_token`).
+    dropped_unfinished: bool,
+}
+
+/// A run that has been marked started ([`AgentSession::begin_run`]): from
+/// here on the session counts as running, so a message is queued for this
+/// run (never a second run) and a stop reaches its token, even while the
+/// agent is still being set up or waits for an executor slot. Dropping it
+/// without running ([`AgentSession::run_started`]) ends the run as stopped.
+pub struct RunStart {
+    guard: RunningGuard,
 }
 
 /// One agent's conversation and controls (see the module docs).
@@ -133,6 +146,10 @@ pub struct AgentSession {
     /// the run's future is dropped (the loop repairs a cut-off tool call at
     /// its next request).
     history: tokio::sync::Mutex<Vec<Message>>,
+    /// Managed-agents executor slots (`max_concurrent_executors`) this
+    /// agent's runs must wait for, first run and resumes alike; `None`: no
+    /// limit applies to it.
+    slot_limit: Mutex<Option<u32>>,
 }
 
 impl AgentSession {
@@ -157,7 +174,31 @@ impl AgentSession {
             resume: Mutex::new(None),
             state: Mutex::new(SessionState::default()),
             history: tokio::sync::Mutex::new(vec![Message::user(prompt)]),
+            slot_limit: Mutex::new(None),
         })
+    }
+
+    /// Make every run of this agent (the first and any resume) wait for one
+    /// of `limit` executor slots (managed-agents mode). `None`: no limit.
+    pub fn set_executor_slot_limit(&self, limit: Option<u32>) {
+        *self.slot_limit.lock() = limit;
+    }
+
+    /// Mark a run started now, before the agent is set up or scheduled, so
+    /// messages sent from here on go to its queue and a stop reaches
+    /// `agent_token` (see [`RunStart`]). Pass the result to
+    /// [`Self::run_started`].
+    pub fn begin_run(self: &Arc<Self>, agent_token: CancellationToken) -> RunStart {
+        let mut state = self.state.lock();
+        state.running = true;
+        state.agent_token = Some(agent_token);
+        state.dropped_unfinished = false;
+        RunStart {
+            guard: RunningGuard {
+                session: self.clone(),
+                armed: true,
+            },
+        }
     }
 
     /// The agent's id.
@@ -287,9 +328,10 @@ impl AgentSession {
             CommandPriority::Normal,
         );
         self.registry.extend_retention(self.id(), MESSAGED_RETENTION);
-        let token = self.reopen_for_resume(&context);
+        let token = self.reopen_for_resume(&context, state.dropped_unfinished);
         state.running = true;
         state.agent_token = Some(token.clone());
+        state.dropped_unfinished = false;
         drop(state);
         runtime.spawn(self.clone().resume_run(context, token));
         Delivery::Resumed
@@ -299,19 +341,36 @@ impl AgentSession {
     /// step (re-registering it if it was pruned), before the resumed run
     /// starts: from here on `x`, stop-all and dismiss act on the new run,
     /// even while a worktree is being recreated. Returns the token.
-    fn reopen_for_resume(self: &Arc<Self>, context: &ResumeContext) -> CancellationToken {
+    fn reopen_for_resume(
+        self: &Arc<Self>,
+        context: &ResumeContext,
+        previous_dropped: bool,
+    ) -> CancellationToken {
         let token = context.run_token();
-        if !self.registry.reopen_with_cancel_token(self.id(), token.clone())
-            // Still reads running: the run before was dropped while it was
-            // recording its end, which lands later. Taking the entry over
-            // starts a new run generation, so that late end is ignored and
-            // cannot mark this resumed run ended (review N1).
-            && !self.registry.adopt_with_cancel_token(self.id(), token.clone())
-        {
-            // Pruned meanwhile: register it again under the same id.
-            self.registry.register(self.spec.clone(), self.cost_tracker.clone());
-            self.registry.set_cancel_token(self.id(), token.clone());
-            self.attach();
+        let reopened = self.registry.reopen_with_cancel_token(self.id(), token.clone())
+            // Still reads running, only because the run before was dropped
+            // while it was recording its end, which lands later. Taking the
+            // entry over starts a new run generation, so that late end is
+            // ignored and cannot mark this resumed run ended (review N1).
+            // A session counts as running from `begin_run` until its run's
+            // end is handled, so no other case reaches here.
+            || (previous_dropped && self.registry.adopt_with_cancel_token(self.id(), token.clone()));
+        if !reopened {
+            match self.registry.get(self.id()) {
+                // Pruned meanwhile: register it again under the same id.
+                None => {
+                    self.registry.register(self.spec.clone(), self.cost_tracker.clone());
+                    self.registry.set_cancel_token(self.id(), token.clone());
+                    self.attach();
+                }
+                // Not expected: an entry that reads running without a run
+                // of this session. Take it over rather than leave the new
+                // run without a reachable stop token.
+                Some(_) => {
+                    tracing::warn!(agent_id = self.id(), "resuming over an entry that still reads running");
+                    self.registry.adopt_with_cancel_token(self.id(), token.clone());
+                }
+            }
         }
         if self.registry.get(self.id()).is_some_and(|e| e.kind == AgentKind::Sync) {
             self.registry.update(self.id(), |e| e.kind = AgentKind::Background);
@@ -334,16 +393,36 @@ impl AgentSession {
         run: AgentRun,
         agent_token: CancellationToken,
     ) -> QueryOutcome {
-        {
-            let mut state = self.state.lock();
-            state.running = true;
-            state.agent_token = Some(agent_token.clone());
-        }
+        let start = self.begin_run(agent_token.clone());
+        self.run_started(start, context, run, agent_token).await
+    }
+
+    /// [`Self::run_to_end`] for a run already marked started with
+    /// [`Self::begin_run`]. When an executor-slot limit applies, the run
+    /// first waits for a slot (the agent shows as queued); it stays
+    /// "running" meanwhile, so messages queue for it and a stop while it
+    /// waits ends it stopped without a model request.
+    pub async fn run_started(
+        self: Arc<Self>,
+        start: RunStart,
+        context: Arc<ResumeContext>,
+        run: AgentRun,
+        agent_token: CancellationToken,
+    ) -> QueryOutcome {
         // If this future is dropped (parent cancel, TeamDelete), the session
         // must not stay "running", or no message could resume it.
-        let mut guard = RunningGuard {
-            session: self.clone(),
-            armed: true,
+        let mut guard = start.guard;
+        let limit = *self.slot_limit.lock();
+        let Some(_slot) =
+            crate::agent_tool::wait_for_executor_slot(self.id(), limit, &agent_token).await
+        else {
+            // Stopped while queued for a slot: no model request was made.
+            let outcome = QueryOutcome::Cancelled;
+            run.finish(status_for_outcome(&outcome), &crate::agent_tool::format_outcome(&outcome))
+                .await;
+            guard.armed = false;
+            self.end_run(true);
+            return outcome;
         };
         let outcome = self.drive(&context, &run, &agent_token).await;
         let text = crate::agent_tool::format_outcome(&outcome);
@@ -450,8 +529,9 @@ impl AgentSession {
         match (self.queue.is_empty(), context, runtime) {
             (false, Some(context), Some(runtime)) => {
                 // Stay "running": the resume takes over.
-                let token = self.reopen_for_resume(&context);
+                let token = self.reopen_for_resume(&context, state.dropped_unfinished);
                 state.agent_token = Some(token.clone());
+                state.dropped_unfinished = false;
                 drop(state);
                 runtime.spawn(self.clone().resume_run(context, token));
             }
@@ -572,7 +652,10 @@ impl Drop for RunningGuard {
         }
         // The run's future was dropped (its parent was cancelled): the agent
         // was stopped. What was queued before is dropped; a message sent
-        // while it was stopping still resumes it.
+        // while it was stopping still resumes it. The run may not have
+        // recorded its end yet (dropped while ending): a resume must then
+        // take the still-running entry over.
+        self.session.state.lock().dropped_unfinished = true;
         self.session.end_run(true);
     }
 }

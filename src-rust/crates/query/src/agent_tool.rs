@@ -205,8 +205,11 @@ fn executor_slot_limit(ctx: &ToolContext) -> Option<u32> {
 /// Wait for an executor slot (when a limit applies). While all slots are
 /// taken the agent's row shows it queued ("waiting", activity queued); it
 /// starts when a slot frees up. `None` when the agent was stopped while it
-/// waited; `Some(None)` when no limit applies.
-async fn wait_for_executor_slot(
+/// waited; `Some(None)` when no limit applies. The agent's session counts
+/// as running meanwhile (see `AgentSession::run_started`), so a message to a
+/// queued agent waits in its queue for this run; it never starts the agent
+/// early.
+pub(crate) async fn wait_for_executor_slot(
     agent_id: &str,
     limit: Option<u32>,
     cancel: &CancellationToken,
@@ -238,25 +241,6 @@ async fn wait_for_executor_slot(
         });
     }
     Some(Some(permit))
-}
-
-/// Run the agent once it has an executor slot (see
-/// [`wait_for_executor_slot`]), holding the slot until its run ends. A stop
-/// while it is still queued ends it stopped without a model request.
-async fn run_when_slot_free(
-    session: Arc<AgentSession>,
-    context: Arc<ResumeContext>,
-    run: AgentRun,
-    cancel: CancellationToken,
-    limit: Option<u32>,
-) -> QueryOutcome {
-    let id = session.id().to_string();
-    let Some(_slot) = wait_for_executor_slot(&id, limit, &cancel).await else {
-        let outcome = QueryOutcome::Cancelled;
-        run.finish(AgentStatus::Stopped, &format_outcome(&outcome)).await;
-        return outcome;
-    };
-    session.run_to_end(context, run, cancel).await
 }
 
 /// A sub-agent's turn cap: the model's explicit `max_turns` > the managed
@@ -406,6 +390,13 @@ impl Tool for AgentTool {
         // Attached at once, so the agent can be stopped even during setup.
         let cancel = ctx.cancel_token.child_token();
         run.set_cancel_token(cancel.clone());
+        // Managed-agents mode: at most max_concurrent_executors run at once
+        // (this run and any resume of it wait for a slot).
+        session.set_executor_slot_limit(executor_slot_limit(ctx));
+        // The run counts as started from here: a message sent while the agent
+        // is set up or queued for a slot goes to its queue (never a second
+        // run), and a stop reaches `cancel`.
+        let start = session.begin_run(cancel.clone());
         // Tools inside the agent (nested agents, model-billed tools) bill to
         // this agent, which forwards to the session total; a parent row's
         // tokens therefore include its nested agents.
@@ -441,8 +432,6 @@ impl Tool for AgentTool {
         // tool; coordinator workers lose the coordinator-only tools.
         let agent_tools =
             subagent_tools(params.tools.as_deref(), crate::coordinator::is_coordinator_mode());
-        // Managed-agents mode: at most max_concurrent_executors run at once.
-        let slot_limit = executor_slot_limit(ctx);
 
         let system_prompt = params.system_prompt.unwrap_or_else(|| {
             let mut prompt = "You are a specialized AI agent helping with a specific sub-task. \
@@ -624,7 +613,7 @@ impl Tool for AgentTool {
                 // meanwhile), records the end, removes the worktree.
                 let outcome = scope_agent(
                     agent_id_bg.clone(),
-                    run_when_slot_free(session, context, run, cancel, slot_limit),
+                    session.run_started(start, context, run, cancel),
                 )
                 .await;
                 report_background_completion(
@@ -684,7 +673,7 @@ impl Tool for AgentTool {
         let mut body: Pin<Box<dyn std::future::Future<Output = QueryOutcome> + Send>> =
             Box::pin(scope_agent(
                 agent_id.clone(),
-                run_when_slot_free(session.clone(), context, run, cancel.clone(), slot_limit),
+                session.clone().run_started(start, context, run, cancel.clone()),
             ));
         // Only a sync agent the main session itself is waiting on is a
         // foreground job (Ctrl+B moves the outermost job, never one nested
@@ -955,6 +944,9 @@ pub(crate) async fn run_team_member(
     // team sub-agent as well (issue #218).
     let cancel = ctx.cancel_token.child_token();
     run.set_cancel_token(cancel.clone());
+    // Started from here: messages (a team broadcast as members start) queue
+    // for this run.
+    let start = session.begin_run(cancel.clone());
     // Tools inside this member (nested agents, model-billed tools) bill to
     // the member, which forwards to the session total.
     let mut member_ctx = (*ctx).clone();
@@ -1033,7 +1025,7 @@ pub(crate) async fn run_team_member(
     // member stopped.
     let outcome = scope_agent(
         identity.agent_id.clone(),
-        session.run_to_end(context, run, cancel),
+        session.run_started(start, context, run, cancel),
     )
     .await;
     format_outcome(&outcome)

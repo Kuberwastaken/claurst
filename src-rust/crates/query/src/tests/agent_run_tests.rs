@@ -1433,3 +1433,102 @@ async fn managed_mode_runs_at_most_max_concurrent_executors() {
     wait_for("p3 slot two", |e| e.status.is_terminal()).await;
     assert_eq!(bodies.lock().unwrap().len(), 2, "the stopped queued agent never ran");
 }
+
+/// Fix round 1 (review finding 1): a message to an agent that waits for an
+/// executor slot goes to its queue; it does not start the agent early (no
+/// second loop, no bypass of max_concurrent_executors). The message is in
+/// the first request of that agent's run once it gets a slot, and a stop
+/// reaches the real run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_queued_executor_waits_for_its_slot() {
+    use claurst_tools::Tool as _;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (address, bodies) = serve_recorded(vec![
+        Step::Gated(gate.clone(), Box::new(Step::Text("first executor done"))),
+        Step::Hang,
+    ])
+    .await;
+    let mut ctx = context_for(address);
+    ctx.managed_agent_config = Some(claurst_core::config::ManagedAgentConfig {
+        enabled: true,
+        manager_model: String::new(),
+        executor_model: String::new(),
+        executor_max_turns: 2,
+        max_concurrent_executors: 1,
+        budget_split: Default::default(),
+        total_budget_usd: None,
+        preset_name: None,
+        executor_isolation: false,
+    });
+    let _first = start_background(&ctx, "fr1 slot one").await;
+    let second = start_background(&ctx, "fr1 slot two").await;
+    let third = start_background(&ctx, "fr1 slot three").await;
+    wait_requests(&bodies, 1).await;
+    wait_for("fr1 slot two", |e| {
+        e.activity == claurst_core::agent_registry::AgentActivity::QueuedForSlot { limit: 1 }
+    })
+    .await;
+
+    // The model messages the queued agent (and the human would use the same
+    // delivery): queued for the run that waits for its slot.
+    let sent = claurst_tools::SendMessageTool
+        .execute(json!({"to": "fr1 slot two", "message": "use the v3 schema"}), &ctx)
+        .await;
+    assert!(!sent.is_error, "{}", sent.content);
+    assert!(sent.content.contains("after its current tool calls"), "{}", sent.content);
+    let session = session_of(&second);
+    assert!(session.is_running(), "the queued run owns the session");
+    assert_eq!(session.pending_messages().len(), 1);
+    // A broadcast reaches it the same way (not a resume).
+    assert_eq!(session.deliver("and keep it short", crate::DeliveryMode::Queued), crate::Delivery::Queued);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(bodies.lock().unwrap().len(), 1, "still one executor in flight: no early start");
+    let queued = entry_named("fr1 slot two").unwrap();
+    assert_eq!(queued.status, AgentStatus::Waiting);
+
+    // The first executor finishes: the second gets the slot and its first
+    // request carries both messages after its task.
+    gate.notify_one();
+    wait_requests(&bodies, 2).await;
+    let first_of_second = request_texts(&bodies.lock().unwrap()[1]);
+    let task = position_of(&first_of_second, "do the thing");
+    let message = position_of(&first_of_second, "use the v3 schema");
+    assert!(task < message, "{first_of_second:#?}");
+    position_of(&first_of_second, "and keep it short");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(bodies.lock().unwrap().len(), 2, "exactly one run of the second agent, and the third still waits");
+
+    // x reaches the real run (one loop, its token is the registry's).
+    let registry = global_agent_registry();
+    assert!(registry.cancel(&second));
+    let stopped = wait_for("fr1 slot two", |e| e.status.is_terminal()).await;
+    assert_eq!(stopped.status, AgentStatus::Stopped);
+    assert!(!session.is_running());
+    // The third now gets the slot; stop it too.
+    wait_requests(&bodies, 3).await;
+    assert!(registry.cancel(&third));
+    wait_for("fr1 slot three", |e| e.status.is_terminal()).await;
+    assert_eq!(bodies.lock().unwrap().len(), 3);
+}
+
+/// Fix round 1: a run counts as started from `begin_run`, before the agent
+/// is set up or scheduled: a message then is queued (never a resume / a
+/// second run); dropping the start without running ends it, and a later
+/// message can resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_during_setup_is_queued_for_the_starting_run() {
+    let registry = global_agent_registry();
+    let spec = claurst_core::agent_registry::AgentSpec::new("fr1-setup", "fr1 setup", AgentKind::Background);
+    let session = crate::AgentSession::new(registry.clone(), spec.clone(), claurst_core::cost::CostTracker::new(), "task");
+    registry.register(spec, claurst_core::cost::CostTracker::new());
+    session.attach();
+    let generation = registry.generation("fr1-setup");
+    let token = tokio_util::sync::CancellationToken::new();
+    let start = session.begin_run(token);
+    assert!(session.is_running());
+    assert_eq!(session.deliver("early message", crate::DeliveryMode::Queued), crate::Delivery::Queued);
+    assert_eq!(registry.generation("fr1-setup"), generation, "no resume took the entry over");
+    assert_eq!(session.pending_messages(), ["early message"]);
+    drop(start);
+    assert!(!session.is_running(), "a start dropped before running ends the run");
+}
