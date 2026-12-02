@@ -942,10 +942,19 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') => self.tasks_overlay.close(),
                 KeyCode::Up => self.tasks_overlay.select_prev(),
                 KeyCode::Down => self.tasks_overlay.select_next(),
-                KeyCode::Enter => {
-                    if let Some((task_id, new_status)) = self.tasks_overlay.cycle_and_persist_status() {
+                KeyCode::Enter => match self.tasks_overlay.cycle_and_persist_status() {
+                    Ok(Some((task_id, new_status))) => {
                         self.status_message = Some(format!("Task {} → {}", task_id, new_status));
                     }
+                    Ok(None) => {}
+                    // A blocked task cannot be started: say why.
+                    Err(reason) => {
+                        self.push_notification(NotificationKind::Warning, reason, Some(6));
+                    }
+                },
+                // Ctrl+T closes the list again.
+                KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.tasks_overlay.close()
                 }
                 _ => {}
             }

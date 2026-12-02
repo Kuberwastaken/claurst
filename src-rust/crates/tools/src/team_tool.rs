@@ -425,7 +425,11 @@ impl Tool for TeamCreateTool {
 
                 let system_prompt = format!(
                     "You are agent '{name}' on team '{team}'.  Your role: {role}.\n\
-                     Work on the assigned task thoroughly and return your complete findings.",
+                     Work on the assigned task thoroughly and return your complete findings.\n\
+                     The team shares a task list: TaskList shows your team's tasks (and shared \
+                     ones); claim one with TaskUpdate status=in_progress (you become its owner) and \
+                     set status=completed when it is done. A task blocked by unfinished tasks \
+                     cannot be claimed yet.",
                     name = agent_name,
                     team = team_name_inner,
                     role = role,
