@@ -19,14 +19,23 @@
 //!
 //! # Bound
 //!
-//! The store is a ring of whole user turns. It keeps at most
-//! [`TRANSCRIPT_MAX_TURNS`] user turns and about [`TRANSCRIPT_MAX_BYTES`] of
-//! text (message text, tool inputs, result previews and notes); when either
-//! limit is passed the oldest turn is dropped (its messages, tool calls and
-//! notes) and counted in `dropped_turns`, which the view shows. The turn in
-//! progress is never dropped. Tool inputs are capped at
-//! [`TOOL_INPUT_MAX_BYTES`] and result previews at three lines /
-//! [`TOOL_PREVIEW_MAX_BYTES`]. The store lives as long as its registry entry
+//! The store keeps at most [`TRANSCRIPT_MAX_TURNS`] user turns and at most
+//! [`TRANSCRIPT_MAX_BYTES`] of text: message text, tool inputs, result
+//! previews, notes, and the reply streaming now. Past either limit:
+//!
+//! 1. whole oldest turns are dropped (their messages, tool calls and notes),
+//!    counted in `dropped_turns`;
+//! 2. when only one turn is left (an agent works almost entirely inside the
+//!    turn of its task prompt), its oldest *steps* are dropped: assistant
+//!    replies, tool calls and notes, oldest first, counted in
+//!    `dropped_steps` ("N earlier steps not kept" in the view).
+//!
+//! The user message that opened the kept turn and its newest step are always
+//! kept, so the store holds at most `TRANSCRIPT_MAX_BYTES` plus that message
+//! and one step (each step itself bounded: tool inputs capped at
+//! [`TOOL_INPUT_MAX_BYTES`], result previews at three lines /
+//! [`TOOL_PREVIEW_MAX_BYTES`], a reply at the model's output limit). The
+//! store lives as long as its registry entry
 //! (the entry holds it) and any open view; the entry stays while the agent
 //! runs and while it can be resumed (registry retention, extended when the
 //! agent is messaged), so a resumable agent always has its transcript.
@@ -69,6 +78,9 @@ pub struct TranscriptToolCall {
     /// Absolute user-turn number (0 = the task prompt's turn); subtract
     /// [`TranscriptState::dropped_turns`] for the index among kept turns.
     pub turn: usize,
+    /// Number of kept messages when the call started (the call follows
+    /// `messages[..after_message]`); orders it among the turn's steps.
+    pub after_message: usize,
     pub status: ToolCallStatus,
     /// First lines of the result, once it ended.
     pub output_preview: Option<String>,
@@ -91,8 +103,9 @@ pub struct TranscriptNote {
     pub kind: NoteKind,
 }
 
-/// Everything the view renders, read under [`AgentTranscript::lock`].
-#[derive(Debug, Default)]
+/// Everything the view renders, read under [`AgentTranscript::lock`] (the
+/// view copies it and renders the copy, so the lock is held briefly).
+#[derive(Debug, Default, Clone)]
 pub struct TranscriptState {
     pub messages: Vec<Message>,
     pub tool_calls: Vec<TranscriptToolCall>,
@@ -106,6 +119,9 @@ pub struct TranscriptState {
     pub status: Option<String>,
     /// Oldest user turns dropped to stay within the bound.
     pub dropped_turns: usize,
+    /// Steps (replies, tool calls, notes) dropped from the oldest kept turn
+    /// to stay within the byte bound.
+    pub dropped_steps: usize,
     /// User turns ever started (kept + dropped).
     total_turns: usize,
     /// Bytes counted against [`TRANSCRIPT_MAX_BYTES`].
@@ -119,9 +135,10 @@ impl TranscriptState {
         call.turn.checked_sub(self.dropped_turns)
     }
 
-    /// Bytes currently counted against the bound.
+    /// Bytes currently counted against the bound (kept text plus the reply
+    /// streaming now).
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.streaming_text.len() + self.streaming_thinking.len()
     }
 
     /// User turns currently kept.
@@ -172,13 +189,76 @@ impl TranscriptState {
     }
 
     /// Drop whole oldest turns while over either limit, keeping the latest
-    /// turn.
+    /// turn; then, still over the byte limit, drop the oldest steps of the
+    /// one turn left, keeping its user message and its newest step.
     fn enforce_bound(&mut self) {
         while self.kept_turns() > 1
-            && (self.kept_turns() > TRANSCRIPT_MAX_TURNS || self.bytes > TRANSCRIPT_MAX_BYTES)
+            && (self.kept_turns() > TRANSCRIPT_MAX_TURNS || self.bytes() > TRANSCRIPT_MAX_BYTES)
         {
             self.drop_oldest_turn();
         }
+        while self.bytes() > TRANSCRIPT_MAX_BYTES {
+            if !self.drop_oldest_step() {
+                break;
+            }
+        }
+    }
+
+    /// Drop the oldest step (assistant reply, tool call or note) of the
+    /// oldest kept turn. Returns `false` when only one step is left.
+    fn drop_oldest_step(&mut self) -> bool {
+        let first_user = self.messages.iter().position(|m| m.role == Role::User);
+        let start = first_user.map_or(0, |u| u + 1);
+        let end = self.messages[start..]
+            .iter()
+            .position(|m| m.role == Role::User)
+            .map_or(self.messages.len(), |i| start + i);
+        let turn = self.dropped_turns;
+        // (position, kind order, index): kind 0 note, 1 tool, 2 message.
+        let mut steps: Vec<(usize, u8, usize)> = Vec::new();
+        for (i, note) in self.notes.iter().enumerate() {
+            if note.after_index >= start && note.after_index <= end {
+                steps.push((note.after_index, 0, i));
+            }
+        }
+        for (i, call) in self.tool_calls.iter().enumerate() {
+            if call.turn == turn {
+                steps.push((call.after_message, 1, i));
+            }
+        }
+        for i in start..end {
+            steps.push((i, 2, i));
+        }
+        if steps.len() <= 1 {
+            return false;
+        }
+        let &(_, kind, index) = steps.iter().min().expect("at least two steps");
+        match kind {
+            0 => {
+                let note = self.notes.remove(index);
+                self.bytes = self.bytes.saturating_sub(note.text.len());
+            }
+            1 => {
+                let call = self.tool_calls.remove(index);
+                self.bytes = self.bytes.saturating_sub(tool_call_bytes(&call));
+            }
+            _ => {
+                let message = self.messages.remove(index);
+                self.bytes = self.bytes.saturating_sub(message_bytes(&message));
+                for call in &mut self.tool_calls {
+                    if call.after_message > index {
+                        call.after_message -= 1;
+                    }
+                }
+                for note in &mut self.notes {
+                    if note.after_index > index {
+                        note.after_index -= 1;
+                    }
+                }
+            }
+        }
+        self.dropped_steps += 1;
+        true
     }
 
     fn drop_oldest_turn(&mut self) {
@@ -198,9 +278,11 @@ impl TranscriptState {
         let removed: usize = self.messages.drain(..cut).map(|m| message_bytes(&m)).sum();
         let oldest = self.dropped_turns;
         let mut tool_bytes = 0;
-        self.tool_calls.retain(|call| {
+        self.tool_calls.retain_mut(|call| {
             let keep = call.turn != oldest;
-            if !keep {
+            if keep {
+                call.after_message = call.after_message.saturating_sub(cut);
+            } else {
                 tool_bytes += tool_call_bytes(call);
             }
             keep
@@ -219,6 +301,8 @@ impl TranscriptState {
         });
         self.bytes = self.bytes.saturating_sub(removed + tool_bytes + note_bytes);
         self.dropped_turns += 1;
+        // The steps dropped so far belonged to the turn just dropped.
+        self.dropped_steps = 0;
     }
 }
 
@@ -329,7 +413,11 @@ impl AgentTranscript {
             s.flush_streaming();
             for call in s.tool_calls.iter_mut().filter(|c| c.status == ToolCallStatus::Running) {
                 call.status = ToolCallStatus::Error;
-                call.output_preview.get_or_insert_with(|| "(interrupted)".to_string());
+                if call.output_preview.is_none() {
+                    let preview = "(interrupted)".to_string();
+                    s.bytes += preview.len();
+                    call.output_preview = Some(preview);
+                }
             }
             s.running = false;
             s.status = None;
@@ -391,9 +479,14 @@ impl AgentTranscript {
                 self.change(|s| {
                     let turn = s.current_turn();
                     if let Some(call) = s.tool_calls.iter_mut().find(|c| &c.id == tool_id) {
+                        // A restarted call replaces its input and clears its
+                        // preview: count the change, not the sum.
+                        let old = tool_call_bytes(call);
                         call.status = ToolCallStatus::Running;
                         call.output_preview = None;
                         call.input_json = input_json;
+                        let new = tool_call_bytes(call);
+                        s.bytes = s.bytes.saturating_sub(old) + new;
                         return;
                     }
                     let call = TranscriptToolCall {
@@ -401,6 +494,7 @@ impl AgentTranscript {
                         name: tool_name.clone(),
                         input_json,
                         turn,
+                        after_message: s.messages.len(),
                         status: ToolCallStatus::Running,
                         output_preview: None,
                     };
@@ -422,7 +516,8 @@ impl AgentTranscript {
                         } else {
                             ToolCallStatus::Done
                         };
-                        s.bytes += preview.len();
+                        let old = call.output_preview.as_ref().map_or(0, String::len);
+                        s.bytes = s.bytes.saturating_sub(old) + preview.len();
                         call.output_preview = Some(preview);
                     }
                 });
@@ -626,13 +721,98 @@ mod tests {
             assert_eq!(s.dropped_turns, 3);
             assert_eq!(s.messages[0].get_all_text(), "turn 3");
         }
-        // One turn larger than the whole budget is still kept (it is live).
+        // One step larger than the whole budget is still kept (it is the
+        // newest step of the turn).
         let t = AgentTranscript::new();
         t.push_user("huge");
         t.apply(&QueryEvent::MessageCommitted(Message::assistant(
             "y".repeat(TRANSCRIPT_MAX_BYTES + 10),
         )));
         assert_eq!(t.lock().kept_turns(), 1);
+        assert_eq!(t.lock().messages.len(), 2);
+    }
+
+    /// I2: an agent that works for thousands of steps inside the turn of
+    /// its task prompt stays within the bound: its oldest steps are dropped,
+    /// its prompt and its newest step are kept, and the byte count matches.
+    #[test]
+    fn a_long_single_turn_stays_within_the_bound() {
+        let t = AgentTranscript::new();
+        t.push_user("the task prompt");
+        let input = format!("{{\"pattern\":\"{}\"}}", "p".repeat(TOOL_INPUT_MAX_BYTES));
+        let result = "r".repeat(TOOL_PREVIEW_MAX_BYTES * 2);
+        for i in 0..2_000 {
+            t.apply(&QueryEvent::MessageCommitted(Message::assistant(format!(
+                "step {i}: {}",
+                "a".repeat(400)
+            ))));
+            let id = format!("t{i}");
+            t.apply(&tool_start(&id, "Grep", &input));
+            t.apply(&tool_end(&id, &result, false));
+            if i % 100 == 0 {
+                t.note(format!("note {i}"), NoteKind::Info);
+            }
+            let s = t.lock();
+            // At most the bound plus one step (the newest: reply + call).
+            assert!(
+                s.bytes() <= TRANSCRIPT_MAX_BYTES + 400 + 20 + TOOL_INPUT_MAX_BYTES + TOOL_PREVIEW_MAX_BYTES + 64,
+                "step {i}: {} bytes",
+                s.bytes()
+            );
+        }
+        let s = t.lock();
+        assert!(s.bytes() <= TRANSCRIPT_MAX_BYTES, "{}", s.bytes());
+        assert_eq!(s.kept_turns(), 1);
+        assert_eq!(s.dropped_turns, 0);
+        assert!(s.dropped_steps > 3_000, "{} steps dropped", s.dropped_steps);
+        assert_eq!(s.messages[0].get_all_text(), "the task prompt", "prompt kept");
+        assert!(s.messages.last().unwrap().get_all_text().starts_with("step 1999:"));
+        assert_eq!(s.tool_calls.last().unwrap().id, "t1999", "newest step kept");
+        let recomputed: usize = s.messages.iter().map(message_bytes).sum::<usize>()
+            + s.tool_calls.iter().map(tool_call_bytes).sum::<usize>()
+            + s.notes.iter().map(|n| n.text.len()).sum::<usize>();
+        assert_eq!(s.bytes(), recomputed, "byte count is exact");
+        // Positions still line up with the kept messages.
+        assert!(s.tool_calls.iter().all(|c| c.after_message <= s.messages.len()));
+    }
+
+    /// The reply streaming now counts toward the bound.
+    #[test]
+    fn streaming_text_counts_toward_the_bound() {
+        let t = AgentTranscript::new();
+        t.push_user("go");
+        for i in 0..10 {
+            t.apply(&QueryEvent::MessageCommitted(Message::assistant(format!(
+                "{i}{}",
+                "x".repeat(TRANSCRIPT_MAX_BYTES / 16)
+            ))));
+        }
+        assert_eq!(t.lock().messages.len(), 11);
+        t.apply(&text_delta(&"s".repeat(TRANSCRIPT_MAX_BYTES / 2)));
+        let s = t.lock();
+        assert!(s.bytes() <= TRANSCRIPT_MAX_BYTES, "{}", s.bytes());
+        assert!(s.messages.len() < 11, "older replies dropped for the stream");
+        assert!(s.dropped_steps > 0);
+    }
+
+    /// M6: replacing a call's input or preview counts the change only.
+    #[test]
+    fn repeated_tool_events_keep_the_byte_count_exact() {
+        let t = AgentTranscript::new();
+        t.push_user("go");
+        for _ in 0..3 {
+            t.apply(&tool_start("t1", "Bash", "{\"command\":\"ls\"}"));
+            t.apply(&tool_end("t1", "one\ntwo", false));
+            t.apply(&tool_end("t1", "three", true));
+        }
+        t.apply(&tool_start("t2", "Bash", "{}"));
+        t.on_finished(&AgentStatus::Stopped);
+        let s = t.lock();
+        let recomputed: usize = s.messages.iter().map(message_bytes).sum::<usize>()
+            + s.tool_calls.iter().map(tool_call_bytes).sum::<usize>()
+            + s.notes.iter().map(|n| n.text.len()).sum::<usize>();
+        assert_eq!(s.bytes(), recomputed);
+        assert_eq!(s.tool_calls.len(), 2);
     }
 
     #[test]
