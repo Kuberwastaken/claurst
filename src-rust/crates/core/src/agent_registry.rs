@@ -38,6 +38,14 @@ pub const MESSAGED_RETENTION: Duration = Duration::minutes(5);
 /// snapshot.
 const EVENT_CAPACITY: usize = 1024;
 
+/// Source of run generations (see [`AgentEntry::generation`]); unique for
+/// the process, so a re-registered entry never reuses an old generation.
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How an agent was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentKind {
@@ -254,6 +262,12 @@ pub struct AgentEntry {
     /// Extra visibility after the end on top of the registry retention
     /// (set when the user messages the agent, see [`MESSAGED_RETENTION`]).
     pub retention_extension: Duration,
+    /// Run generation: changes every time a new run takes the entry over
+    /// (registered, reopened for a resume, or adopted by a resume while the
+    /// old run was still recording its end). A run ends the entry only
+    /// through [`AgentRegistry::finish_run`] with its own generation, so a
+    /// late end from a replaced run can never end its successor.
+    pub generation: u64,
 }
 
 impl AgentEntry {
@@ -342,6 +356,12 @@ impl AgentRegistry {
         self.register_at(spec, cost_tracker, Utc::now())
     }
 
+    /// [`register`](Self::register), returning the new entry's run
+    /// generation (for [`finish_run`](Self::finish_run)).
+    pub fn register_run(&self, spec: AgentSpec, cost_tracker: Arc<CostTracker>) -> u64 {
+        self.register_entry(spec, cost_tracker, Utc::now()).1
+    }
+
     /// [`register`](Self::register) with an explicit start time.
     pub fn register_at(
         &self,
@@ -349,6 +369,15 @@ impl AgentRegistry {
         cost_tracker: Arc<CostTracker>,
         now: DateTime<Utc>,
     ) -> String {
+        self.register_entry(spec, cost_tracker, now).0
+    }
+
+    fn register_entry(
+        &self,
+        spec: AgentSpec,
+        cost_tracker: Arc<CostTracker>,
+        now: DateTime<Utc>,
+    ) -> (String, u64) {
         self.prune_expired(now);
         let id = spec.id.clone();
         // Ids are unique (UUIDs, `agent-<i>@<team>` with unique team
@@ -377,10 +406,17 @@ impl AgentRegistry {
             cost_tracker,
             handles: AgentHandles::default(),
             retention_extension: Duration::zero(),
+            generation: next_generation(),
         };
+        let generation = entry.generation;
         self.entries.write().insert(id.clone(), entry);
         self.emit(AgentRegistryEvent::Registered { id: id.clone() });
-        id
+        (id, generation)
+    }
+
+    /// The entry's current run generation.
+    pub fn generation(&self, id: &str) -> Option<u64> {
+        self.entries.read().get(id).map(|e| e.generation)
     }
 
     /// Apply `f` to a live entry's progress fields and notify subscribers.
@@ -468,6 +504,32 @@ impl AgentRegistry {
         result_preview: Option<String>,
         now: DateTime<Utc>,
     ) -> bool {
+        self.finish_entry(id, None, status, result_preview, now)
+    }
+
+    /// [`finish`](Self::finish) for one run: only when the entry still
+    /// belongs to that run (its [`generation`](AgentEntry::generation) is
+    /// `generation`). A run replaced by a resume (the entry was reopened or
+    /// adopted with a new generation) can no longer end the entry, so its
+    /// late end never marks the resumed run ended.
+    pub fn finish_run(
+        &self,
+        id: &str,
+        generation: u64,
+        status: AgentStatus,
+        result_preview: Option<String>,
+    ) -> bool {
+        self.finish_entry(id, Some(generation), status, result_preview, Utc::now())
+    }
+
+    fn finish_entry(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        status: AgentStatus,
+        result_preview: Option<String>,
+        now: DateTime<Utc>,
+    ) -> bool {
         // A non-terminal status is not an end.
         if !status.is_terminal() {
             return false;
@@ -475,7 +537,10 @@ impl AgentRegistry {
         let finished = {
             let mut entries = self.entries.write();
             match entries.get_mut(id) {
-                Some(entry) if !entry.status.is_terminal() => {
+                Some(entry)
+                    if !entry.status.is_terminal()
+                        && generation.is_none_or(|g| g == entry.generation) =>
+                {
                     entry.status = status.clone();
                     entry.ended_at = Some(now);
                     entry.activity = AgentActivity::Finished;
@@ -507,6 +572,7 @@ impl AgentRegistry {
                     entry.ended_at = None;
                     entry.activity = AgentActivity::Starting;
                     entry.result_preview = None;
+                    entry.generation = next_generation();
                     true
                 }
                 _ => false,
@@ -532,6 +598,7 @@ impl AgentRegistry {
                     entry.activity = AgentActivity::Starting;
                     entry.result_preview = None;
                     entry.handles.cancel_token = Some(token);
+                    entry.generation = next_generation();
                     true
                 }
                 _ => false,
@@ -541,6 +608,31 @@ impl AgentRegistry {
             self.emit(AgentRegistryEvent::Resumed { id: id.to_string() });
         }
         reopened
+    }
+
+    /// A resume takes over an entry that still reads running because the
+    /// run before it has not recorded its end yet (its future was dropped
+    /// while it was ending): attach `token` and start a new run generation
+    /// in one step. The old run's end, when it lands, no longer matches the
+    /// entry's generation and is ignored ([`finish_run`](Self::finish_run)),
+    /// so it cannot mark the resumed run ended. Returns `false` for unknown
+    /// ids and ended entries (those are reopened instead).
+    pub fn adopt_with_cancel_token(&self, id: &str, token: CancellationToken) -> bool {
+        let adopted = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) if !entry.status.is_terminal() => {
+                    entry.handles.cancel_token = Some(token);
+                    entry.generation = next_generation();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if adopted {
+            self.emit(AgentRegistryEvent::Resumed { id: id.to_string() });
+        }
+        adopted
     }
 
     /// Keep the agent visible (and resumable) for at least `extension`
@@ -1153,6 +1245,49 @@ mod tests {
         assert!(new.is_cancelled(), "the stop reaches the new run");
         assert!(!old.is_cancelled(), "not the old run's token");
         assert!(!r.reopen_with_cancel_token("missing", CancellationToken::new()));
+    }
+
+    /// N1: a run replaced by a resume cannot end its successor. Every new
+    /// run (register, reopen, adopt) gets a new generation, and
+    /// `finish_run` with a stale generation changes nothing.
+    #[test]
+    fn a_replaced_run_cannot_end_the_entry() {
+        let r = reg();
+        let first = r.register_run(AgentSpec::new("a", "x", AgentKind::Background), CostTracker::new());
+        assert_eq!(r.generation("a"), Some(first));
+
+        // The first run is still recording its end when a resume adopts
+        // the entry (it reads running) with a new token.
+        let old = CancellationToken::new();
+        r.set_cancel_token("a", old.clone());
+        let new = CancellationToken::new();
+        assert!(r.adopt_with_cancel_token("a", new.clone()));
+        let second = r.generation("a").unwrap();
+        assert_ne!(second, first);
+
+        // The old run's late end is refused: the resumed run stays running,
+        // its progress still applies and a stop reaches its token.
+        assert!(!r.finish_run("a", first, AgentStatus::Stopped, None));
+        assert_eq!(r.get("a").unwrap().status, AgentStatus::Running);
+        assert!(r.update("a", |e| e.turns += 1), "progress of the resumed run applies");
+        assert!(r.cancel("a"));
+        assert!(new.is_cancelled() && !old.is_cancelled());
+        // The resumed run's own end is recorded.
+        assert!(r.finish_run("a", second, AgentStatus::Done, Some("ok".into())));
+        assert_eq!(r.get("a").unwrap().status, AgentStatus::Done);
+
+        // Reopen starts another generation; adopt refuses an ended entry.
+        assert!(!r.adopt_with_cancel_token("a", CancellationToken::new()));
+        assert!(r.reopen_with_cancel_token("a", CancellationToken::new()));
+        let third = r.generation("a").unwrap();
+        assert!(third != second && third != first);
+        assert!(!r.finish_run("a", second, AgentStatus::Done, None));
+        assert_eq!(r.get("a").unwrap().status, AgentStatus::Running);
+        // Unconditional `finish` still works (external stop paths).
+        assert!(r.finish("a", AgentStatus::Stopped, None));
+        assert!(r.reopen("a"));
+        assert!(r.generation("a").unwrap() > third);
+        assert!(!r.adopt_with_cancel_token("missing", CancellationToken::new()));
     }
 
     #[test]

@@ -299,10 +299,15 @@ impl AgentSession {
     /// even while a worktree is being recreated. Returns the token.
     fn reopen_for_resume(self: &Arc<Self>, context: &ResumeContext) -> CancellationToken {
         let token = context.run_token();
-        if !self.registry.reopen_with_cancel_token(self.id(), token.clone()) {
-            if self.registry.get(self.id()).is_none() {
-                self.registry.register(self.spec.clone(), self.cost_tracker.clone());
-            }
+        if !self.registry.reopen_with_cancel_token(self.id(), token.clone())
+            // Still reads running: the run before was dropped while it was
+            // recording its end, which lands later. Taking the entry over
+            // starts a new run generation, so that late end is ignored and
+            // cannot mark this resumed run ended (review N1).
+            && !self.registry.adopt_with_cancel_token(self.id(), token.clone())
+        {
+            // Pruned meanwhile: register it again under the same id.
+            self.registry.register(self.spec.clone(), self.cost_tracker.clone());
             self.registry.set_cancel_token(self.id(), token.clone());
             self.attach();
         }

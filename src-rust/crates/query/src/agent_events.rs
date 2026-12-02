@@ -214,25 +214,32 @@ enum StopSignal {
     /// publish `Finished` when this end won.
     Finish { status: AgentStatus, result: String },
     /// The run was dropped without `finish`: the registry is already
-    /// marked; record the end in the transcript and publish the `Finished`
-    /// event (when the drop's end won).
+    /// marked; record the end in the transcript (unless a newer run owns
+    /// the entry: `status` is `None`) and publish the `Finished` event
+    /// (when the drop's end won).
     Dropped {
-        status: AgentStatus,
+        status: Option<AgentStatus>,
         event: Option<AgentEvent>,
     },
 }
 
 /// Record an end decided by `finish`: mark the registry, note it in the
 /// transcript and publish `Finished` when this end won. Returns whether it
-/// won (the first end wins).
+/// won (the first end wins). A run whose entry has since been taken over
+/// by a resume (a newer run generation) records nothing: the entry, its
+/// transcript and the bus belong to the resumed run now.
 fn record_finish(
     registry: &AgentRegistry,
     transcript: Option<&AgentTranscript>,
     agent_id: &str,
+    generation: u64,
     status: AgentStatus,
     result: String,
 ) -> bool {
-    let marked = registry.finish(agent_id, status.clone(), result_preview(&result));
+    let marked = registry.finish_run(agent_id, generation, status.clone(), result_preview(&result));
+    if !marked && registry.generation(agent_id).is_some_and(|g| g != generation) {
+        return false;
+    }
     if let Some(transcript) = transcript {
         let shown = if marked {
             status.clone()
@@ -262,6 +269,7 @@ fn record_finish(
 async fn forward_events(
     registry: Arc<AgentRegistry>,
     agent_id: String,
+    generation: u64,
     transcript: Option<Arc<AgentTranscript>>,
     mut rx: mpsc::UnboundedReceiver<QueryEvent>,
     mut stop: oneshot::Receiver<StopSignal>,
@@ -293,12 +301,17 @@ async fn forward_events(
         }
     };
     match signal {
-        Some(StopSignal::Finish { status, result }) => {
-            record_finish(&registry, transcript.as_deref(), &agent_id, status, result)
-        }
+        Some(StopSignal::Finish { status, result }) => record_finish(
+            &registry,
+            transcript.as_deref(),
+            &agent_id,
+            generation,
+            status,
+            result,
+        ),
         Some(StopSignal::Dropped { status, event }) => {
-            if let Some(transcript) = &transcript {
-                transcript.on_finished(&status);
+            if let (Some(transcript), Some(status)) = (&transcript, &status) {
+                transcript.on_finished(status);
             }
             if let Some(event) = event {
                 publish_agent_event(event);
@@ -317,6 +330,10 @@ async fn forward_events(
 /// the same id ([`AgentRun::resume`]).
 pub struct AgentRun {
     id: String,
+    /// The registry entry's run generation this run owns (see
+    /// `AgentEntry::generation`); its end is recorded only while the entry
+    /// still has it.
+    generation: u64,
     registry: Arc<AgentRegistry>,
     cost_tracker: Arc<CostTracker>,
     transcript: Option<Arc<AgentTranscript>>,
@@ -359,7 +376,7 @@ impl AgentRun {
             team_id: spec.team_id.clone(),
             model: spec.model.clone(),
         };
-        registry.register(spec, cost_tracker.clone());
+        let generation = registry.register_run(spec, cost_tracker.clone());
         if let Some(transcript) = &transcript {
             transcript.on_running();
         }
@@ -367,7 +384,7 @@ impl AgentRun {
             agent_id: id.clone(),
             kind: started,
         });
-        Self::with_forwarder(id, registry, cost_tracker, transcript)
+        Self::with_forwarder(id, generation, registry, cost_tracker, transcript)
     }
 
     /// Run a finished agent again under the same id: its registry entry is
@@ -383,15 +400,16 @@ impl AgentRun {
         transcript: Option<Arc<AgentTranscript>>,
     ) -> (Self, bool) {
         let id = spec.id.clone();
-        let reregistered = if registry.reopen(&id) {
-            false
-        } else if registry.get(&id).is_some_and(|e| !e.status.is_terminal()) {
+        // The generation this run owns: the entry's after the reopen (or
+        // the caller's reopen / adopt), or the fresh registration's.
+        let (reregistered, generation) = if registry.reopen(&id) {
+            (false, registry.generation(&id).unwrap_or_default())
+        } else if let Some(entry) = registry.get(&id).filter(|e| !e.status.is_terminal()) {
             // Already reopened (with its new stop token) by the caller.
-            false
+            (false, entry.generation)
         } else {
             // Pruned meanwhile: register it afresh.
-            registry.register(spec, cost_tracker.clone());
-            true
+            (true, registry.register_run(spec, cost_tracker.clone()))
         };
         if let Some(transcript) = &transcript {
             transcript.on_resumed();
@@ -401,13 +419,14 @@ impl AgentRun {
             kind: AgentEventKind::Resumed,
         });
         (
-            Self::with_forwarder(id, registry, cost_tracker, transcript),
+            Self::with_forwarder(id, generation, registry, cost_tracker, transcript),
             reregistered,
         )
     }
 
     fn with_forwarder(
         id: String,
+        generation: u64,
         registry: Arc<AgentRegistry>,
         cost_tracker: Arc<CostTracker>,
         transcript: Option<Arc<AgentTranscript>>,
@@ -417,12 +436,14 @@ impl AgentRun {
         let forwarder = tokio::spawn(forward_events(
             registry.clone(),
             id.clone(),
+            generation,
             transcript.clone(),
             rx,
             stop_rx,
         ));
         Self {
             id,
+            generation,
             registry,
             cost_tracker,
             transcript,
@@ -437,6 +458,11 @@ impl AgentRun {
     /// The agent's id.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The registry run generation this run owns.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The per-agent tracker to pass to `run_query_loop`.
@@ -474,7 +500,14 @@ impl AgentRun {
             // The forwarder task is gone (it can only die with the runtime):
             // record the end here.
             self.finished = true;
-            return record_finish(&self.registry, self.transcript.as_deref(), &self.id, status, result);
+            return record_finish(
+                &self.registry,
+                self.transcript.as_deref(),
+                &self.id,
+                self.generation,
+                status,
+                result,
+            );
         }
         let marked = match self.forwarder.take() {
             Some(forwarder) => forwarder.await.ok(),
@@ -489,6 +522,7 @@ impl AgentRun {
                 &self.registry,
                 self.transcript.as_deref(),
                 &self.id,
+                self.generation,
                 AgentStatus::Failed("agent event forwarder failed".to_string()),
                 String::new(),
             ),
@@ -507,7 +541,16 @@ impl Drop for AgentRun {
         if self.finished || self.finishing {
             return;
         }
-        let marked = self.registry.finish(&self.id, AgentStatus::Stopped, None);
+        let marked =
+            self.registry
+                .finish_run(&self.id, self.generation, AgentStatus::Stopped, None);
+        // A resume already took the entry over (newer generation): its
+        // transcript and bus are the resumed run's; record nothing.
+        let replaced = !marked
+            && self
+                .registry
+                .generation(&self.id)
+                .is_some_and(|g| g != self.generation);
         let event = marked.then(|| AgentEvent {
             agent_id: self.id.clone(),
             kind: AgentEventKind::Finished {
@@ -517,21 +560,25 @@ impl Drop for AgentRun {
         });
         // The transcript shows the end that won (an external stop may have
         // been recorded first).
-        let status = if marked {
-            AgentStatus::Stopped
+        let status = if replaced {
+            None
+        } else if marked {
+            Some(AgentStatus::Stopped)
         } else {
-            self.registry
-                .get(&self.id)
-                .map(|e| e.status)
-                .unwrap_or(AgentStatus::Stopped)
+            Some(
+                self.registry
+                    .get(&self.id)
+                    .map(|e| e.status)
+                    .unwrap_or(AgentStatus::Stopped),
+            )
         };
         if let Some(stop) = self.stop_tx.take() {
             // The forwarder is gone only if its task died; publish here.
             if let Err(StopSignal::Dropped { status, event }) =
                 stop.send(StopSignal::Dropped { status, event })
             {
-                if let Some(transcript) = &self.transcript {
-                    transcript.on_finished(&status);
+                if let (Some(transcript), Some(status)) = (&self.transcript, &status) {
+                    transcript.on_finished(status);
                 }
                 if let Some(event) = event {
                     publish_agent_event(event);
@@ -806,6 +853,80 @@ mod tests {
         assert!(!state.running, "the transcript saw the end too");
         assert_eq!(state.tool_calls.len(), 1);
         assert_eq!(state.messages.last().map(Message::get_all_text).as_deref(), Some("answer"));
+    }
+
+    /// N1: the old run is dropped while `finish` waits for its forwarder (a
+    /// parent cancel during cleanup), and a message resumes the agent in
+    /// the gap, before the forwarder recorded that end. The session takes
+    /// the still-running entry over (`adopt_with_cancel_token`, a new run
+    /// generation). The old run's late end must not mark the resumed run
+    /// ended: its progress applies, a stop reaches it, and its own end is
+    /// the one recorded.
+    #[tokio::test]
+    async fn a_late_finish_of_a_replaced_run_does_not_end_the_resumed_run() {
+        use futures::FutureExt;
+        use tokio_util::sync::CancellationToken;
+        let r = registry();
+        let mut bus = subscribe_agent_events();
+        let transcript = AgentTranscript::new();
+        let tracker = CostTracker::new();
+        let spec = AgentSpec::new("n1", "late finish", AgentKind::Background);
+        let run = AgentRun::start_with_transcript(r.clone(), spec.clone(), tracker.clone(), Some(transcript.clone()));
+        let first_token = CancellationToken::new();
+        run.set_cancel_token(first_token.clone());
+        let first_generation = run.generation();
+        // One poll hands the (stopped) end to the forwarder, which has not
+        // run yet on this single-threaded runtime; then the future is
+        // dropped: the end lands later.
+        assert!(run.finish(AgentStatus::Stopped, "").now_or_never().is_none());
+        assert_eq!(r.get("n1").unwrap().status, AgentStatus::Running, "end not recorded yet");
+
+        // The resume decided in that gap (what `reopen_for_resume` does).
+        let new_token = CancellationToken::new();
+        assert!(!r.reopen_with_cancel_token("n1", new_token.clone()), "still reads running");
+        assert!(r.adopt_with_cancel_token("n1", new_token.clone()));
+        let (resumed, reregistered) =
+            AgentRun::resume(r.clone(), spec, tracker, Some(transcript.clone()));
+        assert!(!reregistered);
+        assert_ne!(resumed.generation(), first_generation);
+
+        // Let the old forwarder run and record (try to record) its end.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let e = r.get("n1").unwrap();
+        assert_eq!(e.status, AgentStatus::Running, "the old run's late end was ignored");
+        assert!(transcript.lock().running, "the transcript still shows the resumed run running");
+
+        // The resumed run's progress applies and a stop reaches its token.
+        let tx = resumed.event_sender().unwrap();
+        tx.send(tool_start("t1", "Bash")).unwrap();
+        for _ in 0..50 {
+            if r.get("n1").unwrap().tool_calls == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(r.get("n1").unwrap().tool_calls, 1, "progress of the resumed run is applied");
+        assert!(r.cancel("n1"), "x / stop-all still see it running");
+        assert!(new_token.is_cancelled() && !first_token.is_cancelled());
+        drop(tx);
+        // Its own end is recorded and published.
+        assert!(resumed.finish(AgentStatus::Done, "resumed answer").await);
+        assert_eq!(r.get("n1").unwrap().status, AgentStatus::Done);
+        assert_eq!(r.get("n1").unwrap().result_preview.as_deref(), Some("resumed answer"));
+        let mut ends = Vec::new();
+        while let Ok(ev) = bus.try_recv() {
+            if ev.agent_id == "n1" {
+                match ev.kind {
+                    AgentEventKind::Finished { status, .. } => ends.push(status),
+                    AgentEventKind::Resumed => ends.push(AgentStatus::Running),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(ends, [AgentStatus::Running, AgentStatus::Done], "only the resumed run's end is published");
     }
 
     #[tokio::test]
