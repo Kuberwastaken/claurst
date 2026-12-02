@@ -13,6 +13,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod agent_events;
+pub mod agent_session;
 pub mod agent_tool;
 pub mod agent_transcript;
 pub mod auto_dream;
@@ -33,6 +34,7 @@ pub use agent_events::{
     agent_cost_tracker, apply_query_event, publish_agent_event, status_for_outcome,
     subscribe_agent_events, AgentEvent, AgentEventKind, AgentRun, ProgressState,
 };
+pub use agent_session::{AgentSession, Delivery, DeliveryMode, ResumeContext};
 pub use agent_tool::{init_team_swarm_runner, AgentTool};
 pub use agent_transcript::{
     AgentTranscript, NoteKind, ToolCallStatus, TranscriptNote, TranscriptState,

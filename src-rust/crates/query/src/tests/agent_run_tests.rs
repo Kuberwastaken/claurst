@@ -404,3 +404,473 @@ async fn nested_agent_usage_rolls_up_into_its_parent_agent() {
     assert_eq!(outer_tracker.input_tokens(), 40, "parent agent includes the nested agent");
     assert_eq!(session_ctx.cost_tracker.input_tokens(), 40, "session counts it once");
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2: messaging, resume, stop and interrupt of one agent
+// ---------------------------------------------------------------------------
+
+/// A reply for the recording server.
+#[derive(Clone)]
+enum Step {
+    /// Plain text answer (finish "stop").
+    Text(&'static str),
+    /// One tool call (finish "tool_calls").
+    Tool { name: &'static str, args: &'static str },
+    /// Wait for the gate, then answer with the inner step.
+    Gated(Arc<tokio::sync::Notify>, Box<Step>),
+    /// Accept and never answer.
+    Hang,
+}
+
+fn step_sse(step: &Step) -> String {
+    let chunks = match step {
+        Step::Text(text) => vec![
+            json!({"id":"c","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]}),
+            json!({"id":"c","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ],
+        Step::Tool { name, args } => vec![
+            json!({"id":"c","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":name,"arguments":args}}]}}]}),
+            json!({"id":"c","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        Step::Gated(..) | Step::Hang => unreachable!("not a body"),
+    };
+    let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    body.push_str(&format!(
+        "data: {}\n\n",
+        json!({"id":"c","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}})
+    ));
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+/// Like [`serve`], with these steps, and every request body recorded (in
+/// arrival order).
+async fn serve_recorded(steps: Vec<Step>) -> (std::net::SocketAddr, Arc<StdMutex<Vec<Value>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let queue = Arc::new(StdMutex::new(VecDeque::from(steps)));
+    let bodies = Arc::new(StdMutex::new(Vec::new()));
+    let recorded = bodies.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let step = {
+                let mut q = queue.lock().unwrap();
+                if q.len() > 1 {
+                    q.pop_front().unwrap()
+                } else {
+                    q.front().cloned().unwrap()
+                }
+            };
+            let bodies = bodies.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let body_at = loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..body_at]).to_string();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while raw.len() < body_at + length {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                if let Ok(body) = serde_json::from_slice::<Value>(&raw[body_at..body_at + length]) {
+                    bodies.lock().unwrap().push(body);
+                }
+                let mut step = step;
+                while let Step::Gated(gate, inner) = step {
+                    gate.notified().await;
+                    step = *inner;
+                }
+                if let Step::Hang = step {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    return;
+                }
+                let body = step_sse(&step);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (address, recorded)
+}
+
+/// The texts of a recorded request's messages, in order, as "role: text"
+/// (tool results as "tool: ...").
+fn request_texts(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .map(|m| {
+                    let role = m["role"].as_str().unwrap_or("?");
+                    let text = match &m["content"] {
+                        Value::String(s) => s.clone(),
+                        Value::Array(parts) => parts
+                            .iter()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    format!("{role}: {text}")
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn position_of(texts: &[String], needle: &str) -> usize {
+    texts
+        .iter()
+        .position(|t| t.contains(needle))
+        .unwrap_or_else(|| panic!("{needle:?} not in {texts:#?}"))
+}
+
+async fn wait_requests(bodies: &Arc<StdMutex<Vec<Value>>>, n: usize) {
+    for _ in 0..1000 {
+        if bodies.lock().unwrap().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("server never got {n} requests");
+}
+
+fn session_of(id: &str) -> Arc<crate::AgentSession> {
+    global_agent_registry()
+        .session::<crate::AgentSession>(id)
+        .expect("every agent has a session on its entry")
+}
+
+async fn start_background(ctx: &ToolContext, description: &str) -> String {
+    let result = crate::agent_tool::AgentTool
+        .execute(agent_input(description, true), ctx)
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    serde_json::from_str::<Value>(&result.content).unwrap()["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// T3 / A4: messages typed to a running agent wait for its tool call to
+/// finish, then reach the model in the order they were typed, right after
+/// the tool result; the agent's queue and transcript are on its entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_to_a_running_agent_arrive_after_its_tool_call_in_order() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (address, bodies) = serve_recorded(vec![
+        Step::Gated(
+            gate.clone(),
+            Box::new(Step::Tool { name: "Glob", args: r#"{"pattern":"*.nothing"}"# }),
+        ),
+        Step::Text("done, docstring added"),
+    ])
+    .await;
+    let ctx = context_for(address);
+    let task = tokio::spawn(async move {
+        scope_agent(
+            "p2-parent-queue".to_string(),
+            crate::agent_tool::AgentTool.execute(agent_input("p2 queue order", false), &ctx),
+        )
+        .await
+    });
+    wait_requests(&bodies, 1).await;
+    let id = entry_named("p2 queue order").unwrap().id;
+    let session = session_of(&id);
+    // Phase 1 extension point: the queue is on the entry, typed.
+    let queue = global_agent_registry()
+        .input_queue::<crate::CommandQueue>(&id)
+        .expect("input queue attached");
+    assert_eq!(session.deliver("also add a docstring", crate::DeliveryMode::Queued), crate::Delivery::Queued);
+    assert_eq!(session.deliver("and keep it short", crate::DeliveryMode::Queued), crate::Delivery::Queued);
+    assert_eq!(queue.pending_user_messages().len(), 2, "same queue as the session's");
+    assert_eq!(session.pending_messages(), ["also add a docstring", "and keep it short"]);
+    // The model is still answering the first request: nothing delivered.
+    gate.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(result.content, "done, docstring added");
+
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    let first = request_texts(&bodies[0]);
+    assert!(!first.iter().any(|t| t.contains("docstring")), "not before the tool call: {first:#?}");
+    let second = request_texts(&bodies[1]);
+    let tool = second.iter().position(|t| t.starts_with("tool:")).expect("tool result sent");
+    let a = position_of(&second, "also add a docstring");
+    let b = position_of(&second, "and keep it short");
+    assert!(tool < a && a <= b, "after the tool result, in typed order: {second:#?}");
+    if a == b {
+        // Merged into one user message: still in typed order inside it.
+        let merged = &second[a];
+        assert!(merged.find("also add").unwrap() < merged.find("keep it short").unwrap());
+    }
+    assert!(session.pending_messages().is_empty());
+
+    // The transcript shows the delivered messages as a new user turn after
+    // the tool call, and the final reply.
+    let transcript = global_agent_registry()
+        .transcript::<crate::AgentTranscript>(&id)
+        .expect("transcript attached");
+    let state = transcript.lock();
+    let users: Vec<String> = state
+        .messages
+        .iter()
+        .filter(|m| m.role == claurst_core::types::Role::User)
+        .map(|m| m.get_all_text())
+        .collect();
+    assert_eq!(users, ["do the thing", "also add a docstring", "and keep it short"]);
+    assert_eq!(state.tool_calls.len(), 1);
+    assert_eq!(state.tool_calls[0].name, "Glob");
+    assert_eq!(state.tool_calls[0].turn, 0, "the tool call belongs to the task turn");
+    assert_eq!(
+        state.messages.last().map(|m| m.get_all_text()).as_deref(),
+        Some("done, docstring added")
+    );
+    assert!(!state.running);
+}
+
+/// T5: messaging a finished agent resumes it under the same id with its
+/// full history; it shows as running again, stays longer, and answers in
+/// context.
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_agent_resumes_with_its_history_under_the_same_id() {
+    let (address, bodies) =
+        serve_recorded(vec![Step::Text("first answer: 42"), Step::Text("second answer: 43")]).await;
+    let ctx = context_for(address);
+    let result = crate::agent_tool::AgentTool
+        .execute(agent_input("p2 resume", false), &ctx)
+        .await;
+    assert_eq!(result.content, "first answer: 42");
+    let before = entry_named("p2 resume").unwrap();
+    assert_eq!(before.status, AgentStatus::Done);
+    let session = session_of(&before.id);
+    assert!(!session.is_running());
+    assert_eq!(session.history().unwrap().len(), 2, "history kept after the end");
+
+    assert_eq!(
+        session.deliver("what about plus one?", crate::DeliveryMode::Queued),
+        crate::Delivery::Resumed
+    );
+    let resumed = wait_for("p2 resume", |e| {
+        e.status == AgentStatus::Done && e.result_preview.as_deref() == Some("second answer: 43")
+    })
+    .await;
+    assert_eq!(resumed.id, before.id, "same registry entry");
+    assert_eq!(
+        global_agent_registry().snapshot().iter().filter(|e| e.name == "p2 resume").count(),
+        1
+    );
+    assert_eq!(resumed.kind, AgentKind::Background, "runs detached now");
+    assert_eq!(
+        resumed.retention_extension,
+        claurst_core::agent_registry::MESSAGED_RETENTION,
+        "stays longer if messaged"
+    );
+    assert_eq!(resumed.turns, 2, "counters continue");
+    assert_eq!(resumed.usage().input_tokens, 10, "usage continues on the same tracker");
+
+    let bodies = bodies.lock().unwrap().clone();
+    let second = request_texts(&bodies[1]);
+    let p = position_of(&second, "do the thing");
+    let a = position_of(&second, "first answer: 42");
+    let q = position_of(&second, "what about plus one?");
+    assert!(p < a && a < q, "full history then the new message: {second:#?}");
+    let history = session.history().unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[3].get_all_text(), "second answer: 43");
+
+    let transcript = global_agent_registry()
+        .transcript::<crate::AgentTranscript>(&before.id)
+        .unwrap();
+    let state = transcript.lock();
+    let texts: Vec<String> = state.messages.iter().map(|m| m.get_all_text()).collect();
+    assert_eq!(
+        texts,
+        ["do the thing", "first answer: 42", "what about plus one?", "second answer: 43"]
+    );
+    let notes: Vec<&str> = state.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(notes, ["done", "resumed", "done"]);
+}
+
+/// T4 / A5: stopping one agent (its registry cancel token) ends only that
+/// agent; its siblings and the main session keep running.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_one_agent_leaves_siblings_and_the_main_session_running() {
+    let (address, _bodies) = serve_recorded(vec![Step::Hang]).await;
+    let ctx = context_for(address);
+    let main_turn = ctx.cancel_token.clone();
+    let mut ids = Vec::new();
+    for name in ["p2 stop a", "p2 stop b", "p2 stop c"] {
+        ids.push(start_background(&ctx, name).await);
+    }
+    for name in ["p2 stop a", "p2 stop b", "p2 stop c"] {
+        wait_for(name, |e| e.status == AgentStatus::Running).await;
+    }
+    let registry = global_agent_registry();
+    assert!(registry.cancel(&ids[2]));
+    let stopped = wait_for("p2 stop c", |e| e.status.is_terminal()).await;
+    assert_eq!(stopped.status, AgentStatus::Stopped);
+    // Give the siblings time to (wrongly) stop too.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(entry_named("p2 stop a").unwrap().status, AgentStatus::Running);
+    assert_eq!(entry_named("p2 stop b").unwrap().status, AgentStatus::Running);
+    assert!(!main_turn.is_cancelled(), "the main session's turn is untouched");
+    // The monitor store agrees it was cancelled, with no wake-up.
+    for _ in 0..200 {
+        if claurst_core::tasks::global_registry()
+            .get(&ids[2])
+            .is_some_and(|t| !t.is_running())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        claurst_core::tasks::global_registry().get(&ids[2]).unwrap().status,
+        claurst_core::tasks::TaskStatus::Cancelled
+    );
+    for id in &ids[..2] {
+        registry.cancel(id);
+    }
+    wait_for("p2 stop a", |e| e.status.is_terminal()).await;
+    wait_for("p2 stop b", |e| e.status.is_terminal()).await;
+}
+
+/// T9: interrupting an agent's turn (Esc in its view) cancels only that
+/// turn: the agent ends stopped with its history kept, a sibling and the
+/// main session keep running, and a later message resumes it in context.
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_cancels_only_that_agents_turn() {
+    let (address_a, bodies_a) = serve_recorded(vec![Step::Hang, Step::Text("resumed fine")]).await;
+    let (address_b, _bodies_b) = serve_recorded(vec![Step::Hang]).await;
+    let ctx_a = context_for(address_a);
+    let ctx_b = context_for(address_b);
+    let main_turn = ctx_a.cancel_token.clone();
+    let a = start_background(&ctx_a, "p2 interrupt a").await;
+    let b = start_background(&ctx_b, "p2 interrupt b").await;
+    wait_requests(&bodies_a, 1).await;
+    wait_for("p2 interrupt b", |e| e.status == AgentStatus::Running).await;
+    let session_a = session_of(&a);
+    assert!(session_a.turn_in_progress());
+    assert!(session_a.interrupt());
+    let e = wait_for("p2 interrupt a", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Stopped);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(entry_named("p2 interrupt b").unwrap().status, AgentStatus::Running, "sibling untouched");
+    assert!(!main_turn.is_cancelled(), "main session untouched");
+    assert!(!session_a.interrupt(), "no turn left to interrupt");
+
+    assert_eq!(session_a.deliver("carry on please", crate::DeliveryMode::Queued), crate::Delivery::Resumed);
+    let e = wait_for("p2 interrupt a", |e| e.status == AgentStatus::Done).await;
+    assert_eq!(e.result_preview.as_deref(), Some("resumed fine"));
+    let second = request_texts(&bodies_a.lock().unwrap()[1]);
+    let p = position_of(&second, "do the thing");
+    let marker = position_of(&second, claurst_core::system_prompt::TURN_ABORTED_MESSAGE);
+    let m = position_of(&second, "carry on please");
+    assert!(p < marker && marker <= m, "history, the interrupt marker, the message: {second:#?}");
+    global_agent_registry().cancel(&b);
+    wait_for("p2 interrupt b", |e| e.status.is_terminal()).await;
+}
+
+/// Ctrl+Enter ("send now"): the agent's turn is interrupted and the message
+/// is delivered at once; the agent keeps running (it does not end stopped).
+#[tokio::test(flavor = "multi_thread")]
+async fn send_now_interrupts_the_turn_and_delivers_at_once() {
+    let (address, bodies) = serve_recorded(vec![Step::Hang, Step::Text("switched course")]).await;
+    let ctx = context_for(address);
+    let id = start_background(&ctx, "p2 send now").await;
+    wait_requests(&bodies, 1).await;
+    let session = session_of(&id);
+    assert_eq!(session.deliver("stop that, do this", crate::DeliveryMode::Now), crate::Delivery::SentNow);
+    let e = wait_for("p2 send now", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Done, "kept running through the interrupt");
+    assert_eq!(e.result_preview.as_deref(), Some("switched course"));
+    let second = request_texts(&bodies.lock().unwrap()[1]);
+    assert!(position_of(&second, "do the thing") < position_of(&second, "stop that, do this"));
+}
+
+/// Ctrl+B: a sync agent the main session waits on is moved to the
+/// background: the tool call returns at once, the agent keeps running as a
+/// background agent and its result reaches the monitor store.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_b_moves_a_foreground_sync_agent_to_the_background() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (address, bodies) =
+        serve_recorded(vec![Step::Gated(gate.clone(), Box::new(Step::Text("late result")))]).await;
+    let ctx = context_for(address);
+    // Not scoped to an agent: a main-session tool call, so a foreground job.
+    let task = tokio::spawn(async move {
+        crate::agent_tool::AgentTool
+            .execute(agent_input("p2 ctrl-b", false), &ctx)
+            .await
+    });
+    wait_requests(&bodies, 1).await;
+    let jobs = claurst_core::foreground_jobs::global_foreground_jobs();
+    let mut signalled = Vec::new();
+    for _ in 0..200 {
+        signalled = jobs.background_where(|label| label == "agent: p2 ctrl-b");
+        if !signalled.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(signalled, ["agent: p2 ctrl-b"]);
+    let result = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the tool call returns without waiting for the agent")
+        .unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    let reply: Value = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(reply["status"], "running");
+    assert!(reply["message"].as_str().unwrap().contains("moved agent 'p2 ctrl-b' to the background"));
+    let id = reply["agent_id"].as_str().unwrap().to_string();
+    let e = entry_named("p2 ctrl-b").unwrap();
+    assert_eq!(e.id, id);
+    assert_eq!(e.kind, AgentKind::Background);
+    assert_eq!(e.status, AgentStatus::Running, "still running");
+    assert!(!jobs.labels().iter().any(|l| l == "agent: p2 ctrl-b"), "no longer a foreground job");
+
+    gate.notify_one();
+    let e = wait_for("p2 ctrl-b", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Done);
+    for _ in 0..200 {
+        if claurst_core::tasks::global_registry()
+            .get(&id)
+            .is_some_and(|t| !t.is_running())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let task = claurst_core::tasks::global_registry().get(&id).unwrap();
+    assert_eq!(task.status, claurst_core::tasks::TaskStatus::Completed);
+    assert!(task.render_output().contains("late result"));
+}
+

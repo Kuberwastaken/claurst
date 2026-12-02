@@ -19,11 +19,16 @@
 // agent registry for the length of its run via `AgentRun`: its loop gets a
 // real event sender (progress feeds the registry and the agent event bus)
 // and its own cost tracker (per-agent usage, forwarded to the session total).
+//
+// Each one also runs through an `AgentSession` (attached to its registry
+// entry): its own input queue (the user can message it), a transcript store
+// (the live view), its history kept after it ends (messaging it resumes it),
+// and single-turn interrupts. A sync agent the main session started can be
+// moved to the background with Ctrl+B (see `claurst_core::foreground_jobs`).
 
 use async_trait::async_trait;
 use claurst_api::client::ClientConfig;
 use claurst_api::{AnthropicClient, ModelRegistry, ProviderRegistry};
-use claurst_core::types::Message;
 use claurst_tools::{PermissionLevel, Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -32,8 +37,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use crate::agent_events::{agent_cost_tracker, status_for_outcome, AgentRun};
-use crate::{run_query_loop, QueryConfig, QueryOutcome};
+use crate::agent_events::{agent_cost_tracker, AgentRun};
+use crate::agent_session::{AgentSession, ResumeContext};
+use crate::{QueryConfig, QueryOutcome};
 use claurst_core::agent_registry::{
     current_agent_id, global_agent_registry, scope_agent, AgentKind, AgentSpec, AgentStatus,
 };
@@ -54,7 +60,7 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-async fn create_worktree(git_root: &Path, agent_id: &str) -> Option<PathBuf> {
+pub(crate) async fn create_worktree(git_root: &Path, agent_id: &str) -> Option<PathBuf> {
     let worktree_dir = std::env::temp_dir().join(format!("claude-agent-{}", agent_id));
     let output = tokio::process::Command::new("git")
         .args([
@@ -79,7 +85,7 @@ async fn create_worktree(git_root: &Path, agent_id: &str) -> Option<PathBuf> {
     }
 }
 
-async fn remove_worktree(git_root: &Path, worktree_dir: &Path) {
+pub(crate) async fn remove_worktree(git_root: &Path, worktree_dir: &Path) {
     let _ = tokio::process::Command::new("git")
         .args([
             "worktree",
@@ -245,13 +251,19 @@ impl Tool for AgentTool {
         } else {
             AgentKind::Sync
         };
-        let run = AgentRun::start(
-            global_agent_registry(),
-            AgentSpec::new(agent_id.clone(), params.description.clone(), kind)
-                .parent(current_agent_id())
-                .model(model.clone()),
-            agent_cost_tracker(&ctx.cost_tracker, &model, Some(model_registry.as_ref())),
+        let registry = global_agent_registry();
+        let spec = AgentSpec::new(agent_id.clone(), params.description.clone(), kind)
+            .parent(current_agent_id())
+            .model(model.clone());
+        let tracker = agent_cost_tracker(&ctx.cost_tracker, &model, Some(model_registry.as_ref()));
+        let session = AgentSession::new(registry.clone(), spec.clone(), tracker.clone(), &params.prompt);
+        let run = AgentRun::start_with_transcript(
+            registry,
+            spec,
+            tracker,
+            Some(session.transcript().clone()),
         );
+        session.attach();
         // Tools inside the agent (nested agents, model-billed tools) bill to
         // this agent, which forwards to the session total; a parent row's
         // tokens therefore include its nested agents.
@@ -455,12 +467,22 @@ impl Tool for AgentTool {
                 .into_iter()
                 .filter(|t| t.name() != claurst_core::constants::TOOL_NAME_AGENT)
                 .collect();
+            let context = Arc::new(ResumeContext {
+                client: client.clone(),
+                tools: Arc::new(agent_tools_bg),
+                ctx: agent_ctx.clone(),
+                config: query_config.clone(),
+                worktree: git_root.clone().zip(worktree_path.clone()),
+            });
+            session.set_resume_context(ResumeContext {
+                client: context.client.clone(),
+                tools: context.tools.clone(),
+                ctx: context.ctx.clone(),
+                config: context.config.clone(),
+                worktree: context.worktree.clone(),
+            });
 
-            let client_bg = client.clone();
-            let ctx_bg = agent_ctx.clone();
-            let config_bg = query_config.clone();
             let description_bg = params.description.clone();
-            let prompt_bg = params.prompt.clone();
             let agent_id_bg = agent_id.clone();
             // Completion wake-up (#444): tell the session when this finishes.
             let notifier = if ctx.config.subagent_completion_wakeups() {
@@ -471,72 +493,18 @@ impl Tool for AgentTool {
             let notify = notifier.is_some();
 
             tokio::spawn(async move {
-                let mut messages = vec![Message::user(prompt_bg)];
+                // Runs the loop (and again for messages typed to the agent
+                // meanwhile), records the end, removes the worktree.
                 let outcome = scope_agent(
                     agent_id_bg.clone(),
-                    run_query_loop(
-                        client_bg.as_ref(),
-                        &mut messages,
-                        &agent_tools_bg,
-                        &ctx_bg,
-                        &config_bg,
-                        run.cost_tracker(),
-                        run.event_sender(),
-                        cancel,
-                        None,
-                    ),
+                    session.run_to_end(context, run, cancel),
                 )
                 .await;
-
-                // Cleanup worktree if one was created.
-                if let (Some(root), Some(wt)) = (git_root, worktree_path) {
-                    remove_worktree(&root, &wt).await;
-                }
-
-                // Respect a prior external cancellation mark from monitor cancel.
-                let cancelled = matches!(
-                    claurst_core::tasks::global_registry()
-                        .get(&agent_id_bg)
-                        .map(|t| t.status),
-                    Some(claurst_core::tasks::TaskStatus::Cancelled)
-                );
-
-                // A loop cancelled with its parent turn (Esc / Ctrl+C) was
-                // stopped on purpose, like a monitor cancel: no wake-up.
-                let stopped = matches!(outcome, QueryOutcome::Cancelled);
-                let result_text = format_outcome(&outcome);
-                run.finish(status_for_outcome(&outcome), &result_text).await;
-                claurst_core::tasks::global_registry().append_output(&agent_id_bg, &result_text);
-
-                if !cancelled {
-                    let status = if stopped {
-                        claurst_core::tasks::TaskStatus::Cancelled
-                    } else if result_text.starts_with("[Agent error:")
-                        || result_text.starts_with("[Agent stopped:")
-                    {
-                        claurst_core::tasks::TaskStatus::Failed(result_text.clone())
-                    } else {
-                        claurst_core::tasks::TaskStatus::Completed
-                    };
-                    let state = status.to_string();
-                    claurst_core::tasks::global_registry().update_status(&agent_id_bg, status);
-                    if let Some(notifier) = notifier.filter(|_| !stopped) {
-                        notifier.notify(claurst_tools::completion_notice(
-                            "subagent",
-                            &[
-                                ("id", &agent_id_bg),
-                                ("state", &state),
-                                ("description", &description_bg),
-                            ],
-                            &result_text,
-                        ));
-                    }
-                }
-
-                debug!(
-                    agent_id = %agent_id_bg,
-                    description = %description_bg,
-                    "Background agent completed"
+                report_background_completion(
+                    &agent_id_bg,
+                    &description_bg,
+                    &outcome,
+                    notifier,
                 );
             });
 
@@ -563,38 +531,59 @@ impl Tool for AgentTool {
         // -----------------------------------------------------------------------
         // Synchronous mode: run the sub-agent loop and wait for completion.
         // -----------------------------------------------------------------------
-        let mut messages = vec![Message::user(params.prompt)];
         // Derive the sub-agent's token as a CHILD of the parent's so a parent
         // cancel propagates into this sub-agent's own run_query_loop (issue #218).
         let cancel = ctx.cancel_token.child_token();
         run.set_cancel_token(cancel.clone());
+        let context = Arc::new(ResumeContext {
+            client: client.clone(),
+            tools: Arc::new(agent_tools),
+            ctx: agent_ctx.clone(),
+            config: query_config,
+            worktree: git_root.zip(worktree_path),
+        });
+        session.set_resume_context(ResumeContext {
+            client: context.client.clone(),
+            tools: context.tools.clone(),
+            ctx: context.ctx.clone(),
+            config: context.config.clone(),
+            worktree: context.worktree.clone(),
+        });
 
-        let outcome = scope_agent(
-            agent_id.clone(),
-            run_query_loop(
-                client.as_ref(),
-                &mut messages,
-                &agent_tools,
-                &agent_ctx,
-                &query_config,
-                run.cost_tracker(),
-                run.event_sender(),
-                cancel,
-                None, // no pending message queue for sub-agents
-            ),
-        )
-        .await;
-
-        // Record the end before the cleanup await: a parent cancel that
-        // drops this future during cleanup must not turn a finished run
-        // into a stopped one.
-        run.finish(status_for_outcome(&outcome), &format_outcome(&outcome))
-            .await;
-
-        // Cleanup worktree if one was created.
-        if let (Some(root), Some(wt)) = (git_root, worktree_path) {
-            remove_worktree(&root, &wt).await;
-        }
+        // The run records its end before the worktree cleanup await, so a
+        // parent cancel that drops this future during cleanup cannot turn a
+        // finished run into a stopped one. The body owns everything it uses,
+        // so Ctrl+B can hand it, still running, to a spawned task.
+        let mut body: Pin<Box<dyn std::future::Future<Output = QueryOutcome> + Send>> =
+            Box::pin(scope_agent(
+                agent_id.clone(),
+                session.clone().run_to_end(context, run, cancel.clone()),
+            ));
+        // Only a sync agent the main session itself is waiting on is a
+        // foreground job (Ctrl+B moves the outermost job, never one nested
+        // inside another agent).
+        let foreground = current_agent_id().is_none().then(|| {
+            claurst_core::foreground_jobs::global_foreground_jobs()
+                .register(format!("agent: {}", params.description))
+        });
+        let outcome = match foreground {
+            Some(guard) => {
+                tokio::select! {
+                    outcome = &mut body => outcome,
+                    _ = guard.backgrounded() => {
+                        drop(guard);
+                        return move_agent_to_background(
+                            agent_id,
+                            params.description,
+                            cancel,
+                            body,
+                            ctx,
+                        );
+                    }
+                }
+            }
+            None => body.await,
+        };
 
         match outcome {
             QueryOutcome::EndTurn { message, usage } => {
@@ -629,11 +618,115 @@ impl Tool for AgentTool {
     }
 }
 
+/// Ctrl+B on a running sync agent: keep it running in a spawned task and
+/// return to the parent's turn at once, as if the agent had been started
+/// with `run_in_background`. Its row turns into a background agent, the
+/// monitor tool can see it, and its result is sent to the session when it
+/// finishes (when completion wake-ups are on).
+fn move_agent_to_background(
+    agent_id: String,
+    description: String,
+    cancel: tokio_util::sync::CancellationToken,
+    body: Pin<Box<dyn std::future::Future<Output = QueryOutcome> + Send>>,
+    ctx: &ToolContext,
+) -> ToolResult {
+    global_agent_registry().update(&agent_id, |e| e.kind = AgentKind::Background);
+    let mut task = claurst_core::tasks::BackgroundTask::new(format!("subagent: {}", description));
+    task.id = agent_id.clone();
+    task.cancel_token = Some(cancel);
+    let _ = claurst_core::tasks::global_registry().register(task);
+    let notifier = if ctx.config.subagent_completion_wakeups() {
+        ctx.completion_notifier.clone()
+    } else {
+        None
+    };
+    let notify = notifier.is_some();
+    let id = agent_id.clone();
+    let name = description.clone();
+    tokio::spawn(async move {
+        let outcome = body.await;
+        report_background_completion(&id, &name, &outcome, notifier);
+    });
+    ToolResult::success(
+        serde_json::json!({
+            "agent_id": agent_id,
+            "status": "running",
+            "message": if notify {
+                format!(
+                    "The user moved agent '{}' to the background; it keeps running. Its result will be sent to you automatically when it finishes; do not poll for it. Continue with independent work or end your turn.",
+                    description
+                )
+            } else {
+                format!(
+                    "The user moved agent '{}' to the background; it keeps running. Use monitor with action=status/output and task_id='{}'.",
+                    description, agent_id
+                )
+            }
+        })
+        .to_string(),
+    )
+}
+
+/// A background agent ended: store its result for the monitor tool, set the
+/// task status and (unless it was stopped on purpose) wake the session with
+/// a completion notice.
+fn report_background_completion(
+    agent_id: &str,
+    description: &str,
+    outcome: &QueryOutcome,
+    notifier: Option<claurst_tools::CompletionNotifier>,
+) {
+    // Respect a prior external cancellation mark from monitor cancel.
+    let cancelled = matches!(
+        claurst_core::tasks::global_registry()
+            .get(agent_id)
+            .map(|t| t.status),
+        Some(claurst_core::tasks::TaskStatus::Cancelled)
+    );
+
+    // A loop cancelled with its parent turn (Esc / Ctrl+C) was
+    // stopped on purpose, like a monitor cancel: no wake-up.
+    let stopped = matches!(outcome, QueryOutcome::Cancelled);
+    let result_text = format_outcome(outcome);
+    claurst_core::tasks::global_registry().append_output(agent_id, &result_text);
+
+    if !cancelled {
+        let status = if stopped {
+            claurst_core::tasks::TaskStatus::Cancelled
+        } else if result_text.starts_with("[Agent error:")
+            || result_text.starts_with("[Agent stopped:")
+        {
+            claurst_core::tasks::TaskStatus::Failed(result_text.clone())
+        } else {
+            claurst_core::tasks::TaskStatus::Completed
+        };
+        let state = status.to_string();
+        claurst_core::tasks::global_registry().update_status(agent_id, status);
+        if let Some(notifier) = notifier.filter(|_| !stopped) {
+            notifier.notify(claurst_tools::completion_notice(
+                "subagent",
+                &[
+                    ("id", agent_id),
+                    ("state", &state),
+                    ("description", description),
+                ],
+                &result_text,
+            ));
+        }
+    }
+
+    debug!(
+        agent_id = %agent_id,
+        description = %description,
+        "Background agent completed"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Helper: convert a QueryOutcome into a result string for background agents
 // ---------------------------------------------------------------------------
 
-fn format_outcome(outcome: &QueryOutcome) -> String {
+pub(crate) fn format_outcome(outcome: &QueryOutcome) -> String {
     match outcome {
         QueryOutcome::EndTurn { message, .. } => message.get_all_text(),
         QueryOutcome::MaxTokens { partial_message, .. } => format!(
@@ -717,14 +810,20 @@ pub(crate) async fn run_team_member(
         &ctx,
     );
     let model_registry = Arc::new(build_model_registry());
-    let run = AgentRun::start(
-        global_agent_registry(),
-        AgentSpec::new(identity.agent_id.clone(), identity.name.clone(), AgentKind::Team)
-            .team(identity.team_id.clone())
-            .parent(current_agent_id())
-            .model(model.clone()),
-        agent_cost_tracker(&ctx.cost_tracker, &model, Some(model_registry.as_ref())),
+    let registry = global_agent_registry();
+    let spec = AgentSpec::new(identity.agent_id.clone(), identity.name.clone(), AgentKind::Team)
+        .team(identity.team_id.clone())
+        .parent(current_agent_id())
+        .model(model.clone());
+    let tracker = agent_cost_tracker(&ctx.cost_tracker, &model, Some(model_registry.as_ref()));
+    let session = AgentSession::new(registry.clone(), spec.clone(), tracker.clone(), &prompt);
+    let run = AgentRun::start_with_transcript(
+        registry,
+        spec,
+        tracker,
+        Some(session.transcript().clone()),
     );
+    session.attach();
     // Child of the parent's token so a parent cancel propagates into this
     // team sub-agent as well (issue #218).
     let cancel = ctx.cancel_token.child_token();
@@ -795,24 +894,26 @@ pub(crate) async fn run_team_member(
         ..Default::default()
     };
 
-    let mut messages = vec![claurst_core::types::Message::user(prompt)];
+    let context = Arc::new(ResumeContext {
+        client,
+        tools: Arc::new(agent_tools),
+        ctx: member_ctx,
+        config: query_config,
+        worktree: None,
+    });
+    session.set_resume_context(ResumeContext {
+        client: context.client.clone(),
+        tools: context.tools.clone(),
+        ctx: context.ctx.clone(),
+        config: context.config.clone(),
+        worktree: None,
+    });
+    // If TeamDelete drops this future mid-run, dropping the run marks the
+    // member stopped.
     let outcome = scope_agent(
         identity.agent_id.clone(),
-        crate::run_query_loop(
-            client.as_ref(),
-            &mut messages,
-            &agent_tools,
-            &member_ctx,
-            &query_config,
-            run.cost_tracker(),
-            run.event_sender(),
-            cancel,
-            None,
-        ),
+        session.run_to_end(context, run, cancel),
     )
     .await;
-
-    let text = format_outcome(&outcome);
-    run.finish(status_for_outcome(&outcome), &text).await;
-    text
+    format_outcome(&outcome)
 }
