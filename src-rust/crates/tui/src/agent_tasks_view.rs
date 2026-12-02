@@ -409,7 +409,6 @@ pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("esc ", key),
         Span::raw("close  "),
         Span::styled("/tasklist /stopall /bg", key),
-        Span::raw(" team tasks · stop all · to background"),
     ]);
     frame.render_widget(Paragraph::new(hint), hint_area);
 }
