@@ -97,7 +97,7 @@ pub use computer_use::ComputerUseTool;
 pub use mcp_auth_tool::McpAuthTool;
 pub use repl_tool::ReplTool;
 pub use synthetic_output::SyntheticOutputTool;
-pub use team_tool::{TeamCreateTool, TeamDeleteTool, register_agent_runner, AgentRunFn};
+pub use team_tool::{TeamCreateTool, TeamDeleteTool, TeamAgentIdentity, register_agent_runner, AgentRunFn};
 pub use remote_trigger::RemoteTriggerTool;
 pub use monitor_tool::MonitorTool;
 pub use goal_complete::GoalCompleteTool;

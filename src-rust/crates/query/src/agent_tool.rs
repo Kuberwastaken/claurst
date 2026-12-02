@@ -14,6 +14,11 @@
 //     file edits don't conflict with the parent checkout or sibling agents.
 //   - `run_in_background: true` — fire-and-forget; returns agent_id immediately.
 //     Use the `monitor` tool to check completion status/output.
+//
+// Every sub-agent (sync, background, team member) is registered in the core
+// agent registry for the length of its run via `AgentRun`: its loop gets a
+// real event sender (progress feeds the registry and the agent event bus)
+// and its own cost tracker (per-agent usage, forwarded to the session total).
 
 use async_trait::async_trait;
 use claurst_api::client::ClientConfig;
@@ -27,7 +32,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+use crate::agent_events::{agent_cost_tracker, status_for_outcome, AgentRun};
 use crate::{run_query_loop, QueryConfig, QueryOutcome};
+use claurst_core::agent_registry::{
+    current_agent_id, global_agent_registry, scope_agent, AgentKind, AgentSpec,
+};
 
 // ---------------------------------------------------------------------------
 // Worktree isolation helpers
@@ -414,6 +423,22 @@ impl Tool for AgentTool {
             task.cancel_token = Some(cancel.clone());
             let _ = claurst_core::tasks::global_registry().register(task);
 
+            // Live registry entry (agent panel): registered before the spawn
+            // so the row shows at once and the parent is the agent (if any)
+            // whose loop is making this call.
+            let run = AgentRun::start(
+                global_agent_registry(),
+                AgentSpec::new(agent_id.clone(), params.description.clone(), AgentKind::Background)
+                    .parent(current_agent_id())
+                    .model(query_config.model.clone()),
+                agent_cost_tracker(
+                    &ctx.cost_tracker,
+                    &query_config.model,
+                    query_config.model_registry.as_deref(),
+                ),
+            );
+            run.set_cancel_token(cancel.clone());
+
             // Re-create the tool list inside the closure so it is owned and Send.
             let agent_tools_bg: Vec<Box<dyn Tool>> = claurst_tools::all_tools()
                 .into_iter()
@@ -423,7 +448,6 @@ impl Tool for AgentTool {
             let client_bg = client.clone();
             let ctx_bg = ctx.clone();
             let config_bg = query_config.clone();
-            let cost_tracker_bg = ctx.cost_tracker.clone();
             let description_bg = params.description.clone();
             let prompt_bg = params.prompt.clone();
             let agent_id_bg = agent_id.clone();
@@ -437,16 +461,19 @@ impl Tool for AgentTool {
 
             tokio::spawn(async move {
                 let mut messages = vec![Message::user(prompt_bg)];
-                let outcome = run_query_loop(
-                    client_bg.as_ref(),
-                    &mut messages,
-                    &agent_tools_bg,
-                    &ctx_bg,
-                    &config_bg,
-                    cost_tracker_bg,
-                    None,
-                    cancel,
-                    None,
+                let outcome = scope_agent(
+                    agent_id_bg.clone(),
+                    run_query_loop(
+                        client_bg.as_ref(),
+                        &mut messages,
+                        &agent_tools_bg,
+                        &ctx_bg,
+                        &config_bg,
+                        run.cost_tracker(),
+                        run.event_sender(),
+                        cancel,
+                        None,
+                    ),
                 )
                 .await;
 
@@ -466,7 +493,8 @@ impl Tool for AgentTool {
                 // A loop cancelled with its parent turn (Esc / Ctrl+C) was
                 // stopped on purpose, like a monitor cancel: no wake-up.
                 let stopped = matches!(outcome, QueryOutcome::Cancelled);
-                let result_text = format_outcome(outcome);
+                let result_text = format_outcome(&outcome);
+                run.finish(status_for_outcome(&outcome), &result_text).await;
                 claurst_core::tasks::global_registry().append_output(&agent_id_bg, &result_text);
 
                 if !cancelled {
@@ -528,17 +556,32 @@ impl Tool for AgentTool {
         // Derive the sub-agent's token as a CHILD of the parent's so a parent
         // cancel propagates into this sub-agent's own run_query_loop (issue #218).
         let cancel = ctx.cancel_token.child_token();
+        let run = AgentRun::start(
+            global_agent_registry(),
+            AgentSpec::new(agent_id.clone(), params.description.clone(), AgentKind::Sync)
+                .parent(current_agent_id())
+                .model(query_config.model.clone()),
+            agent_cost_tracker(
+                &ctx.cost_tracker,
+                &query_config.model,
+                query_config.model_registry.as_deref(),
+            ),
+        );
+        run.set_cancel_token(cancel.clone());
 
-        let outcome = run_query_loop(
-            client.as_ref(),
-            &mut messages,
-            &agent_tools,
-            ctx,
-            &query_config,
-            ctx.cost_tracker.clone(),
-            None, // no event forwarding for sub-agents
-            cancel,
-            None, // no pending message queue for sub-agents
+        let outcome = scope_agent(
+            agent_id.clone(),
+            run_query_loop(
+                client.as_ref(),
+                &mut messages,
+                &agent_tools,
+                ctx,
+                &query_config,
+                run.cost_tracker(),
+                run.event_sender(),
+                cancel,
+                None, // no pending message queue for sub-agents
+            ),
         )
         .await;
 
@@ -546,6 +589,8 @@ impl Tool for AgentTool {
         if let (Some(root), Some(wt)) = (git_root, worktree_path) {
             remove_worktree(&root, &wt).await;
         }
+        run.finish(status_for_outcome(&outcome), &format_outcome(&outcome))
+            .await;
 
         match outcome {
             QueryOutcome::EndTurn { message, usage } => {
@@ -584,7 +629,7 @@ impl Tool for AgentTool {
 // Helper: convert a QueryOutcome into a result string for background agents
 // ---------------------------------------------------------------------------
 
-fn format_outcome(outcome: QueryOutcome) -> String {
+fn format_outcome(outcome: &QueryOutcome) -> String {
     match outcome {
         QueryOutcome::EndTurn { message, .. } => message.get_all_text(),
         QueryOutcome::MaxTokens { partial_message, .. } => format!(
@@ -622,7 +667,8 @@ pub fn init_team_swarm_runner() {
          tools: Option<Vec<String>>,
          system: Option<String>,
          max_turns: Option<u32>,
-         ctx: Arc<claurst_tools::ToolContext>| {
+         ctx: Arc<claurst_tools::ToolContext>,
+         identity: claurst_tools::TeamAgentIdentity| {
             // We must return a Pin<Box<dyn Future<...> + Send>>.
             Box::pin(async move {
                 let anthropic_key = ctx.config.resolve_anthropic_api_key().unwrap_or_default();
@@ -708,21 +754,41 @@ pub fn init_team_swarm_runner() {
                 // Child of the parent's token so a parent cancel propagates into
                 // this team sub-agent as well (issue #218).
                 let cancel = ctx.cancel_token.child_token();
+                // Live registry entry for this team member. If TeamDelete drops
+                // this future mid-run, dropping `run` marks the member stopped.
+                let run = AgentRun::start(
+                    global_agent_registry(),
+                    AgentSpec::new(identity.agent_id.clone(), identity.name.clone(), AgentKind::Team)
+                        .team(identity.team_id.clone())
+                        .parent(current_agent_id())
+                        .model(query_config.model.clone()),
+                    agent_cost_tracker(
+                        &ctx.cost_tracker,
+                        &query_config.model,
+                        query_config.model_registry.as_deref(),
+                    ),
+                );
+                run.set_cancel_token(cancel.clone());
                 let mut messages = vec![claurst_core::types::Message::user(prompt)];
-                let outcome = crate::run_query_loop(
-                    client.as_ref(),
-                    &mut messages,
-                    &agent_tools,
-                    &ctx,
-                    &query_config,
-                    ctx.cost_tracker.clone(),
-                    None,
-                    cancel,
-                    None,
+                let outcome = scope_agent(
+                    identity.agent_id.clone(),
+                    crate::run_query_loop(
+                        client.as_ref(),
+                        &mut messages,
+                        &agent_tools,
+                        &ctx,
+                        &query_config,
+                        run.cost_tracker(),
+                        run.event_sender(),
+                        cancel,
+                        None,
+                    ),
                 )
                 .await;
 
-                format_outcome(outcome)
+                let text = format_outcome(&outcome);
+                run.finish(status_for_outcome(&outcome), &text).await;
+                text
             }) as Pin<Box<dyn std::future::Future<Output = String> + Send>>
         },
     );

@@ -42,6 +42,7 @@ use uuid::Uuid;
 ///   system      — optional system prompt override
 ///   max_turns   — max agent turns (default 10 when None)
 ///   ctx         — parent tool context (cloned in for the sub-agent)
+///   identity    — the member's id, name and team, for the agent registry
 ///
 /// Returns the agent's final text output.
 pub type AgentRunFn = Arc<
@@ -52,10 +53,23 @@ pub type AgentRunFn = Arc<
             Option<String>,        // system prompt
             Option<u32>,           // max_turns
             Arc<ToolContext>,      // context
+            TeamAgentIdentity,     // registry identity
         ) -> Pin<Box<dyn Future<Output = String> + Send>>
         + Send
         + Sync,
 >;
+
+/// Who a team member is, so the runner can register it in the live agent
+/// registry under the same id the team config records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamAgentIdentity {
+    /// `agent-<index>@<team>`, as written to the team's config.json.
+    pub agent_id: String,
+    /// The member's name from the TeamCreate spec.
+    pub name: String,
+    /// The (disambiguated) team name.
+    pub team_id: String,
+}
 
 static AGENT_RUNNER: OnceCell<AgentRunFn> = OnceCell::new();
 
@@ -80,9 +94,10 @@ async fn run_agent(
     system: Option<String>,
     max_turns: Option<u32>,
     ctx: Arc<ToolContext>,
+    identity: TeamAgentIdentity,
 ) -> String {
     if let Some(runner) = AGENT_RUNNER.get() {
-        runner(description, prompt, tools, system, max_turns, ctx).await
+        runner(description, prompt, tools, system, max_turns, ctx, identity).await
     } else {
         "[No agent runner registered — cc-query not initialised]".to_string()
     }
@@ -404,6 +419,11 @@ impl Tool for TeamCreateTool {
                 );
 
                 let description = format!("{}/{}", team_name_inner, agent_name);
+                let identity = TeamAgentIdentity {
+                    agent_id: format!("agent-{}@{}", i, team_name_inner),
+                    name: agent_name.clone(),
+                    team_id: team_name_inner.clone(),
+                };
 
                 async move {
                     // Honour cancellation: return early if the team was deleted
@@ -420,6 +440,7 @@ impl Tool for TeamCreateTool {
                             Some(system_prompt),
                             Some(10),
                             ctx_inner,
+                            identity,
                         ) => out,
                         _ = cancel.cancelled() => "[Agent cancelled by TeamDelete]".to_string(),
                     };

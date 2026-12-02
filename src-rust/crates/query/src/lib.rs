@@ -12,6 +12,7 @@
 // thread many parameters by design; splitting would obscure the control flow.
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent_events;
 pub mod agent_tool;
 pub mod auto_dream;
 pub mod away_summary;
@@ -27,6 +28,10 @@ pub mod sanitize;
 pub mod session_memory;
 
 mod runner;
+pub use agent_events::{
+    agent_cost_tracker, apply_query_event, publish_agent_event, status_for_outcome,
+    subscribe_agent_events, AgentEvent, AgentEventKind, AgentRun, ProgressState,
+};
 pub use agent_tool::{init_team_swarm_runner, AgentTool};
 pub use command_queue::{drain_command_queue, CommandPriority, CommandQueue, QueuedCommand};
 pub use compact::{
