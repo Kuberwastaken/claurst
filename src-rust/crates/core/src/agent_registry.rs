@@ -28,6 +28,11 @@ use tokio_util::sync::CancellationToken;
 /// How long a finished agent stays visible before it is pruned.
 pub const DEFAULT_RETENTION: Duration = Duration::seconds(30);
 
+/// Extra time a finished agent stays visible (and resumable) once the user
+/// has messaged it: "stays longer if messaged". Added on top of the
+/// registry's retention, counted from the end of the agent's latest run.
+pub const MESSAGED_RETENTION: Duration = Duration::minutes(5);
+
 /// Capacity of the change-notification channel. A subscriber that falls
 /// further behind than this sees `RecvError::Lagged` and should re-read a
 /// snapshot.
@@ -164,6 +169,8 @@ pub struct AgentHandles {
     pub input_queue: Option<AgentHandle>,
     /// Store of this agent's conversation for a live transcript view.
     pub transcript: Option<AgentHandle>,
+    /// The agent's conversation driver (full history, resume, interrupt).
+    pub session: Option<AgentHandle>,
 }
 
 impl std::fmt::Debug for AgentHandles {
@@ -172,6 +179,7 @@ impl std::fmt::Debug for AgentHandles {
             .field("cancel_token", &self.cancel_token.is_some())
             .field("input_queue", &self.input_queue.is_some())
             .field("transcript", &self.transcript.is_some())
+            .field("session", &self.session.is_some())
             .finish()
     }
 }
@@ -243,6 +251,9 @@ pub struct AgentEntry {
     /// [`CostTracker::child_of`]).
     pub cost_tracker: Arc<CostTracker>,
     pub handles: AgentHandles,
+    /// Extra visibility after the end on top of the registry retention
+    /// (set when the user messages the agent, see [`MESSAGED_RETENTION`]).
+    pub retention_extension: Duration,
 }
 
 impl AgentEntry {
@@ -258,10 +269,12 @@ impl AgentEntry {
     }
 
     /// `true` while the entry should be shown: running, or ended less than
-    /// `retention` ago.
+    /// `retention` (plus the entry's own extension) ago.
     pub fn is_visible(&self, now: DateTime<Utc>, retention: Duration) -> bool {
         match self.ended_at {
-            Some(ended) if self.status.is_terminal() => now < ended + retention,
+            Some(ended) if self.status.is_terminal() => {
+                now < ended + retention + self.retention_extension
+            }
             _ => true,
         }
     }
@@ -283,6 +296,10 @@ pub enum AgentRegistryEvent {
     Updated { id: String },
     Finished { id: String, status: AgentStatus },
     Removed { id: String, status: AgentStatus },
+    /// A finished agent runs again (it was messaged); same id, same entry.
+    Resumed { id: String },
+    /// A finished agent was dismissed from the panel by the user.
+    Dismissed { id: String },
 }
 
 /// Thread-safe registry of live agents.
@@ -359,6 +376,7 @@ impl AgentRegistry {
             result_preview: None,
             cost_tracker,
             handles: AgentHandles::default(),
+            retention_extension: Duration::zero(),
         };
         self.entries.write().insert(id.clone(), entry);
         self.emit(AgentRegistryEvent::Registered { id: id.clone() });
@@ -476,6 +494,88 @@ impl AgentRegistry {
         finished
     }
 
+    /// Run a finished agent again under the same id (it was messaged): the
+    /// entry goes back to running with its counters, usage, handles and
+    /// retention extension kept. Returns `false` for unknown ids and for
+    /// agents that have not ended (a running agent needs no resume).
+    pub fn reopen(&self, id: &str) -> bool {
+        let reopened = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) if entry.status.is_terminal() => {
+                    entry.status = AgentStatus::Running;
+                    entry.ended_at = None;
+                    entry.activity = AgentActivity::Starting;
+                    entry.result_preview = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if reopened {
+            self.emit(AgentRegistryEvent::Resumed { id: id.to_string() });
+        }
+        reopened
+    }
+
+    /// Keep the agent visible (and resumable) for at least `extension`
+    /// beyond the registry retention after its end. Never shortens an
+    /// extension already granted. Returns `false` for unknown ids.
+    pub fn extend_retention(&self, id: &str, extension: Duration) -> bool {
+        let found = {
+            let mut entries = self.entries.write();
+            match entries.get_mut(id) {
+                Some(entry) => {
+                    entry.retention_extension = entry.retention_extension.max(extension);
+                    true
+                }
+                None => false,
+            }
+        };
+        if found {
+            self.emit(AgentRegistryEvent::Updated { id: id.to_string() });
+        }
+        found
+    }
+
+    /// Stop one agent: cancel its token, which also stops the agents it
+    /// started (their tokens are children of it). Siblings, the parent and
+    /// the main session are not touched. The agent's loop then returns and
+    /// its run marks the entry stopped. Returns `false` for unknown or
+    /// already ended agents and for agents without a cancel token.
+    pub fn cancel(&self, id: &str) -> bool {
+        let token = {
+            let entries = self.entries.read();
+            match entries.get(id) {
+                Some(entry) if !entry.status.is_terminal() => entry.handles.cancel_token.clone(),
+                _ => None,
+            }
+        };
+        match token {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove a finished agent from the registry at once (the user
+    /// dismissed its row). A running agent is not removed: stop it first.
+    pub fn dismiss(&self, id: &str) -> bool {
+        let removed = {
+            let mut entries = self.entries.write();
+            match entries.get(id) {
+                Some(entry) if entry.status.is_terminal() => entries.remove(id).is_some(),
+                _ => false,
+            }
+        };
+        if removed {
+            self.emit(AgentRegistryEvent::Dismissed { id: id.to_string() });
+        }
+        removed
+    }
+
     /// Remove entries that ended more than the retention ago. Returns the
     /// removed entries and notifies subscribers of each.
     pub fn prune_expired(&self, now: DateTime<Utc>) -> Vec<AgentEntry> {
@@ -566,6 +666,17 @@ impl AgentRegistry {
     /// The agent's transcript handle, downcast to its concrete type.
     pub fn transcript<T: Any + Send + Sync>(&self, id: &str) -> Option<Arc<T>> {
         let handle = self.entries.read().get(id)?.handles.transcript.clone()?;
+        handle.downcast::<T>().ok()
+    }
+
+    /// Attach the agent's conversation driver (resume / interrupt).
+    pub fn set_session(&self, id: &str, handle: AgentHandle) -> bool {
+        self.set_handle(id, |h| h.session = Some(handle))
+    }
+
+    /// The agent's conversation driver, downcast to its concrete type.
+    pub fn session<T: Any + Send + Sync>(&self, id: &str) -> Option<Arc<T>> {
+        let handle = self.entries.read().get(id)?.handles.session.clone()?;
         handle.downcast::<T>().ok()
     }
 
@@ -931,6 +1042,86 @@ mod tests {
         assert!(r.set_transcript("a", Arc::new(String::from("log"))), "settable after end");
         assert_eq!(r.transcript::<String>("a").as_deref().map(String::as_str), Some("log"));
         assert!(!r.set_cancel_token("missing", CancellationToken::new()));
+    }
+
+    #[test]
+    fn reopen_keeps_the_entry_and_messaged_agents_stay_longer() {
+        let r = reg();
+        let mut events = r.subscribe();
+        let tracker = CostTracker::new();
+        r.register_at(AgentSpec::new("a", "resumable", AgentKind::Sync), tracker.clone(), t0());
+        r.update("a", |e| {
+            e.turns = 3;
+            e.tool_calls = 2;
+        });
+        tracker.add_usage(100, 10, 0, 0);
+        assert!(!r.reopen("a"), "a running agent needs no resume");
+        r.finish_at("a", AgentStatus::Done, Some("first answer".into()), t0());
+        assert!(r.set_input_queue("a", Arc::new(5u8)));
+
+        assert!(r.reopen("a"));
+        let e = r.get("a").unwrap();
+        assert_eq!(e.status, AgentStatus::Running);
+        assert_eq!(e.ended_at, None);
+        assert_eq!(e.activity, AgentActivity::Starting);
+        assert_eq!(e.result_preview, None);
+        assert_eq!((e.turns, e.tool_calls), (3, 2), "counters kept");
+        assert_eq!(e.usage().input_tokens, 100, "same tracker");
+        assert_eq!(r.input_queue::<u8>("a").as_deref(), Some(&5), "handles kept");
+        assert!(!r.reopen("missing"));
+        let kinds: Vec<AgentRegistryEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(kinds.contains(&AgentRegistryEvent::Resumed { id: "a".into() }));
+
+        // Messaged: the finished entry stays MESSAGED_RETENTION longer.
+        let end = t0() + Duration::seconds(10);
+        r.finish_at("a", AgentStatus::Done, None, end);
+        assert!(r.extend_retention("a", MESSAGED_RETENTION));
+        assert!(r.extend_retention("a", Duration::seconds(1)), "never shortens");
+        let gone_at = end + DEFAULT_RETENTION + MESSAGED_RETENTION;
+        assert!(r.get("a").unwrap().is_visible(gone_at - Duration::milliseconds(1), DEFAULT_RETENTION));
+        assert!(r.prune_expired(gone_at - Duration::milliseconds(1)).is_empty());
+        assert_eq!(r.prune_expired(gone_at).len(), 1);
+        assert!(!r.extend_retention("a", MESSAGED_RETENTION), "unknown once pruned");
+    }
+
+    #[test]
+    fn cancel_stops_only_that_agent_and_dismiss_removes_only_finished_rows() {
+        let r = reg();
+        let parent = CancellationToken::new();
+        let tokens: Vec<CancellationToken> = (0..3).map(|_| parent.child_token()).collect();
+        for (i, token) in tokens.iter().enumerate() {
+            let id = format!("s{i}");
+            r.register_at(AgentSpec::new(id.clone(), "sibling", AgentKind::Background), CostTracker::new(), t0());
+            r.set_cancel_token(&id, token.clone());
+        }
+        // A child of s1 (its token derives from s1's).
+        let grandchild = tokens[1].child_token();
+        assert!(r.cancel("s1"));
+        assert!(tokens[1].is_cancelled() && grandchild.is_cancelled());
+        assert!(!tokens[0].is_cancelled() && !tokens[2].is_cancelled(), "siblings untouched");
+        assert!(!parent.is_cancelled(), "the parent (main session) untouched");
+        assert!(!r.cancel("missing"));
+
+        let mut events = r.subscribe();
+        assert!(!r.dismiss("s0"), "a running agent is not dismissed");
+        r.finish_at("s0", AgentStatus::Stopped, None, t0());
+        assert!(!r.cancel("s0"), "an ended agent has nothing to cancel");
+        assert!(r.dismiss("s0"));
+        assert!(r.get("s0").is_none());
+        assert_eq!(events.try_recv().unwrap(), AgentRegistryEvent::Finished { id: "s0".into(), status: AgentStatus::Stopped });
+        assert_eq!(events.try_recv().unwrap(), AgentRegistryEvent::Dismissed { id: "s0".into() });
+        assert!(!r.dismiss("s0"));
+    }
+
+    #[test]
+    fn session_slot_is_typed_and_settable_after_end() {
+        let r = reg();
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Sync), CostTracker::new(), t0());
+        r.finish_at("a", AgentStatus::Done, None, t0());
+        assert!(r.set_session("a", Arc::new(String::from("driver"))));
+        assert_eq!(r.session::<String>("a").as_deref().map(String::as_str), Some("driver"));
+        assert!(r.session::<u32>("a").is_none());
+        assert!(!r.set_session("missing", Arc::new(1u8)));
     }
 
     #[tokio::test]
