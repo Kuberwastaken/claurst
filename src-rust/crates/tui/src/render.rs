@@ -635,7 +635,8 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     // Live agent panel: directly below the prompt, zero rows without agents.
     let now = chrono::Utc::now();
     let agent_rows = app.agents_panel.rows(now);
-    let agents_panel_height = crate::agents_panel::panel_height(agent_rows.len());
+    let agents_panel_height =
+        crate::agents_panel::panel_height_within(agent_rows.len(), size.height);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

@@ -68,14 +68,46 @@ pub fn panel_height(total: usize) -> u16 {
     }
 }
 
-/// Index of the first agent row shown, keeping `selected` in view.
-pub fn window_start(total: usize, selected: Option<usize>) -> usize {
-    if total <= MAX_VISIBLE_ROWS {
+/// Share of the terminal height the panel may take, as a fraction
+/// (numerator, denominator). 2/5 keeps the full 8 rows + `+N more` on a
+/// 24-row terminal while leaving short terminals room for the prompt.
+const MAX_SCREEN_SHARE: (u16, u16) = (2, 5);
+
+/// [`panel_height`] capped to the share of a `terminal_height`-row screen
+/// the panel may use (at least 1 row while there are agents).
+pub fn panel_height_within(total: usize, terminal_height: u16) -> u16 {
+    let natural = panel_height(total);
+    if natural == 0 {
         return 0;
     }
-    let last_start = total - MAX_VISIBLE_ROWS;
+    let cap = (terminal_height.saturating_mul(MAX_SCREEN_SHARE.0) / MAX_SCREEN_SHARE.1).max(1);
+    natural.min(cap)
+}
+
+/// For `total` agents in a panel `height` rows tall: how many agent rows
+/// fit, and whether a `+N more` line follows them.
+pub fn visible_rows(total: usize, height: u16) -> (usize, bool) {
+    let height = height as usize;
+    if total == 0 || height == 0 {
+        (0, false)
+    } else if total <= height && total <= MAX_VISIBLE_ROWS {
+        (total, false)
+    } else if height >= 2 {
+        ((height - 1).min(MAX_VISIBLE_ROWS), true)
+    } else {
+        // One row only: show the (selected) agent, no room for the count.
+        (1, false)
+    }
+}
+
+/// Index of the first of `shown` agent rows, keeping `selected` in view.
+pub fn window_start(total: usize, shown: usize, selected: Option<usize>) -> usize {
+    if shown == 0 || total <= shown {
+        return 0;
+    }
+    let last_start = total - shown;
     match selected {
-        Some(sel) if sel >= MAX_VISIBLE_ROWS => (sel + 1 - MAX_VISIBLE_ROWS).min(last_start),
+        Some(sel) if sel >= shown => (sel + 1 - shown).min(last_start),
         _ => 0,
     }
 }
@@ -327,8 +359,8 @@ pub fn row_line(row: &AgentTreeRow, now: DateTime<Utc>, selected: bool) -> Line<
     }
 }
 
-/// Draw the panel for `rows` into `area` (which should be
-/// [`panel_height`]`(rows.len())` tall).
+/// Draw the panel for `rows` into `area` ([`panel_height_within`] rows
+/// tall); a shorter area shows fewer rows and a larger `+N more`.
 pub fn render_agents_panel(
     rows: &[AgentTreeRow],
     state: &AgentsPanelState,
@@ -340,16 +372,16 @@ pub fn render_agents_panel(
         return;
     }
     let selected = state.selected_index(rows);
-    let start = window_start(rows.len(), selected);
-    let shown = rows.len().min(MAX_VISIBLE_ROWS);
+    let (shown, more) = visible_rows(rows.len(), area.height);
+    let start = window_start(rows.len(), shown, selected);
     let mut lines: Vec<Line> = rows[start..start + shown]
         .iter()
         .enumerate()
         .map(|(i, row)| row_line(row, now, selected == Some(start + i)))
         .collect();
-    if rows.len() > MAX_VISIBLE_ROWS {
+    if more {
         lines.push(Line::from(Span::styled(
-            format!("   +{} more", rows.len() - MAX_VISIBLE_ROWS),
+            format!("   +{} more", rows.len() - shown),
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -544,6 +576,48 @@ mod tests {
         assert_eq!(panel_height(8), 8);
         assert_eq!(panel_height(9), 9);
         assert_eq!(panel_height(40), 9);
+        // Capped to 2/5 of the screen (24 rows -> 9, the full panel).
+        assert_eq!(panel_height_within(40, 24), 9);
+        assert_eq!(panel_height_within(3, 24), 3);
+        assert_eq!(panel_height_within(40, 15), 6);
+        assert_eq!(panel_height_within(40, 2), 1);
+        assert_eq!(panel_height_within(0, 2), 0);
+        assert_eq!(visible_rows(40, 9), (8, true));
+        assert_eq!(visible_rows(5, 9), (5, false));
+        assert_eq!(visible_rows(5, 3), (2, true));
+        assert_eq!(visible_rows(5, 1), (1, false));
+        assert_eq!(visible_rows(0, 4), (0, false));
+    }
+
+    /// A tiny terminal with many agents: the panel shrinks, nothing panics,
+    /// the prompt keeps its rows.
+    #[test]
+    fn short_terminal_caps_the_panel_and_keeps_the_prompt() {
+        let r = registry();
+        let now = Utc::now();
+        for i in 0..12 {
+            add(&r, &format!("{i:02}"), AgentKind::Background, None, now + Duration::milliseconds(i));
+        }
+        let app = app_with(r);
+        for (w, h) in [(20u16, 6u16), (80, 10), (1, 3)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+            let panel = app.agents_panel.last_area.get();
+            assert!(panel.height <= panel_height_within(12, h), "{w}x{h}: {panel:?}");
+            // On a 3-row screen the prompt and footer win; the panel may
+            // get squeezed to nothing, but drawing must not panic.
+            if h >= 6 {
+                assert!(panel.height >= 1, "{w}x{h}: agents still shown");
+            }
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let panel = app.agents_panel.last_area.get();
+        assert_eq!(panel.height, 4, "2/5 of 10 rows");
+        let input = app.last_input_area.get();
+        assert!(input.height >= 2, "prompt keeps room: {input:?}");
+        let lines = buffer_lines(terminal.backend().buffer());
+        assert_eq!(lines[panel.y as usize + 3], "   +9 more");
     }
 
     #[test]
@@ -593,9 +667,10 @@ mod tests {
         let lines = render_rows(&state, now, 80);
         assert!(lines[0].contains("agent 03"), "window scrolled: {lines:?}");
         assert!(lines[7].contains("agent 10"));
-        assert_eq!(window_start(11, Some(10)), 3);
-        assert_eq!(window_start(11, Some(2)), 0);
-        assert_eq!(window_start(5, Some(4)), 0);
+        assert_eq!(window_start(11, 8, Some(10)), 3);
+        assert_eq!(window_start(11, 8, Some(2)), 0);
+        assert_eq!(window_start(5, 5, Some(4)), 0);
+        assert_eq!(window_start(5, 0, Some(4)), 0);
     }
 
     #[test]
