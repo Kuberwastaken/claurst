@@ -203,15 +203,45 @@ fn in_scope(task: &Task, caller_team: Option<&str>) -> bool {
     }
 }
 
+/// Serializes task claims and dependency changes: validation and the write
+/// happen under this one lock, so two agents claiming the same task cannot
+/// both win, and two edges cannot close a cycle between them.
+static CLAIM_LOCK: Lazy<parking_lot::Mutex<()>> = Lazy::new(|| parking_lot::Mutex::new(()));
+
+/// Statuses that mean work on the task has started (a claim).
+fn starts_work(status: &TaskStatus) -> bool {
+    matches!(status, TaskStatus::InProgress | TaskStatus::Running)
+}
+
+/// `true` when making `task_id` blocked by `blocker` would close a cycle:
+/// `blocker` is `task_id` or (transitively) waits on it.
+fn would_cycle(task_id: &str, blocker: &str) -> bool {
+    let mut stack = vec![blocker.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if id == task_id {
+            return true;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(t) = TASK_STORE.get(&id) {
+            stack.extend(t.blocked_by.iter().cloned());
+        }
+    }
+    false
+}
+
 /// Set a task's status the way the Ctrl+T list does (pending ->
 /// in_progress -> completed): the blocker rule applies, so a blocked task
 /// cannot be moved to in_progress. Returns the error text when refused.
 pub fn set_status_checked(task_id: &str, status: TaskStatus) -> Result<(), String> {
+    let _claim = CLAIM_LOCK.lock();
     let task = TASK_STORE
         .get(task_id)
         .map(|t| t.value().clone())
         .ok_or_else(|| format!("Task '{task_id}' not found"))?;
-    if status == TaskStatus::InProgress && task.status != TaskStatus::InProgress {
+    if starts_work(&status) && !starts_work(&task.status) {
         let open = open_blockers(&task);
         if !open.is_empty() {
             return Err(blocked_error(&task, &open));
@@ -311,6 +341,7 @@ impl Tool for TaskCreateTool {
             task.owner_name = name;
         }
         let blockers: Vec<String> = params.blocked_by.unwrap_or_default();
+        let _claim = CLAIM_LOCK.lock();
         for blocker in &blockers {
             if !TASK_STORE.contains_key(blocker) {
                 return ToolResult::error(format!("blocked_by: task '{}' not found", blocker));
@@ -370,7 +401,14 @@ impl Tool for TaskGetTool {
 
         // Clone before rendering: the full view reads the blocker tasks.
         let task = TASK_STORE.get(&params.task_id).map(|t| t.value().clone());
+        let caller_team = calling_agent().and_then(|(_, _, team)| team);
         match task {
+            // Another team's task is not this caller's (team scope).
+            Some(task) if !in_scope(&task, caller_team.as_deref()) => ToolResult::error(format!(
+                "Task '{}' belongs to team '{}', not to your team",
+                task.id,
+                task.team.as_deref().unwrap_or_default()
+            )),
             Some(task) => ToolResult::success(
                 serde_json::to_string_pretty(&task.to_full_value()).unwrap_or_default()
             ),
@@ -446,8 +484,10 @@ impl Tool for TaskUpdateTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
         };
 
+        // Validation and the write happen under one lock (atomic claims).
         // Validate against a copy first: reading blocker tasks while holding
         // this task's write guard could deadlock on the store's shard.
+        let _claim = CLAIM_LOCK.lock();
         let current = match TASK_STORE.get(&params.task_id) {
             Some(t) => t.value().clone(),
             None => return ToolResult::error(format!("Task '{}' not found", params.task_id)),
@@ -479,12 +519,30 @@ impl Tool for TaskUpdateTool {
             .as_deref()
             .filter(|o| !o.trim().is_empty())
             .map(resolve_owner);
-        // Claiming: moving the task to in_progress, or the calling agent
-        // taking it as its owner. Not allowed while blockers are open.
-        let starts = new_status == Some(TaskStatus::InProgress)
-            && current.status != TaskStatus::InProgress;
+        // Claiming: moving the task to a working status (in_progress,
+        // running), or the calling agent taking it as its owner. Not allowed
+        // while blockers are open, nor (for an agent) while another owner
+        // holds it: only the lead (main session) or the human reassigns.
+        let starts = new_status.as_ref().is_some_and(starts_work) && !starts_work(&current.status);
         let takes = matches!((&new_owner, &caller), (Some((owner, _)), Some((me, _, _))) if owner == me)
             && current.owner.as_deref() != caller.as_ref().map(|(me, _, _)| me.as_str());
+        let reassigns = caller.is_some()
+            && new_owner
+                .as_ref()
+                .is_some_and(|(owner, _)| current.owner.as_deref().is_some_and(|o| o != owner));
+        if let (Some((me, _, _)), Some(owner)) = (&caller, current.owner.as_deref()) {
+            // Setting a working status on someone else's task counts as a
+            // claim too (even when it is already in progress).
+            let works = new_status.as_ref().is_some_and(starts_work);
+            if (starts || takes || reassigns || works) && owner != me {
+                return ToolResult::error(format!(
+                    "Task {} \"{}\" is owned by {}; only its owner, the lead or the user can claim or reassign it.",
+                    current.id,
+                    current.subject,
+                    current.owner_name.as_deref().unwrap_or(owner)
+                ));
+            }
+        }
         if starts || takes {
             let open = open_blockers(&current);
             if !open.is_empty() {
@@ -505,6 +563,23 @@ impl Tool for TaskUpdateTool {
                 if !TASK_STORE.contains_key(other) {
                     return ToolResult::error(format!("Task '{}' not found", other));
                 }
+            }
+        }
+        // No dependency cycles (they would block both tasks forever).
+        for blocker in params.add_blocked_by.iter().flatten() {
+            if would_cycle(&current.id, blocker) {
+                return ToolResult::error(format!(
+                    "Task '{}' cannot be blocked by '{}': '{}' already waits on it (a cycle).",
+                    current.id, blocker, blocker
+                ));
+            }
+        }
+        for blocked in params.add_blocks.iter().flatten() {
+            if would_cycle(blocked, &current.id) {
+                return ToolResult::error(format!(
+                    "Task '{}' cannot block '{}': it already waits on '{}' (a cycle).",
+                    current.id, blocked, blocked
+                ));
             }
         }
 
@@ -754,7 +829,13 @@ impl Tool for TaskOutputTool {
 
         // Clone before rendering: the full view reads the blocker tasks.
         let task = TASK_STORE.get(&params.task_id).map(|t| t.value().clone());
+        let caller_team = calling_agent().and_then(|(_, _, team)| team);
         match task {
+            Some(task) if !in_scope(&task, caller_team.as_deref()) => ToolResult::error(format!(
+                "Task '{}' belongs to team '{}', not to your team",
+                task.id,
+                task.team.as_deref().unwrap_or_default()
+            )),
             Some(task) => {
                 let retrieval_status = match &task.status {
                     TaskStatus::Completed | TaskStatus::Failed => "success",
@@ -915,6 +996,69 @@ mod tests {
         let t = task(&filed);
         assert_eq!(t.team.as_deref(), Some("red-scope"));
         assert_eq!((t.owner.as_deref(), t.owner_name.as_deref()), (Some("scope-a@red"), Some("ann")), "owner name resolves to the id");
+    }
+
+    /// Fix round 1 (review finding 7): claims are exclusive (another
+    /// agent's task cannot be taken; the lead can reassign), every working
+    /// status checks blockers, cycles are refused, TaskGet is team-scoped,
+    /// and concurrent claims have exactly one winner.
+    #[tokio::test]
+    async fn claims_are_exclusive_atomic_and_cycle_free() {
+        member("ex-a@ex", "ex alice", "ex-team");
+        member("ex-b@ex", "ex bob", "ex-team");
+        member("ex-z@other", "ex zed", "ex-other");
+        let job = create(Some("ex-a@ex"), json!({"subject": "ex job", "description": "d"})).await;
+        let claimed = run_as("ex-a@ex", &TaskUpdateTool, json!({"task_id": job, "status": "in_progress"})).await;
+        assert!(!claimed.is_error, "{}", claimed.content);
+        // Bob cannot take Alice's task, neither by owner nor by status.
+        for input in [json!({"task_id": job, "owner": "ex bob"}), json!({"task_id": job, "status": "running"})] {
+            let stolen = run_as("ex-b@ex", &TaskUpdateTool, input).await;
+            assert!(stolen.is_error && stolen.content.contains("owned by ex alice"), "{}", stolen.content);
+        }
+        assert_eq!(task(&job).owner.as_deref(), Some("ex-a@ex"));
+        // The lead (main session) can reassign.
+        assert!(!run(&TaskUpdateTool, json!({"task_id": job, "owner": "ex bob"})).await.is_error);
+        assert_eq!(task(&job).owner.as_deref(), Some("ex-b@ex"));
+
+        // "running" is a claim too: blockers are checked.
+        let first = create(None, json!({"subject": "ex first", "description": "d"})).await;
+        let second = create(None, json!({"subject": "ex second", "description": "d", "blocked_by": [first]})).await;
+        let bypass = run(&TaskUpdateTool, json!({"task_id": second, "status": "running"})).await;
+        assert!(bypass.is_error && bypass.content.contains("blocked by"), "{}", bypass.content);
+        // Cycles are refused, both ways of adding the edge.
+        let cyc = run(&TaskUpdateTool, json!({"task_id": first, "addBlockedBy": [second]})).await;
+        assert!(cyc.is_error && cyc.content.contains("cycle"), "{}", cyc.content);
+        let cyc = run(&TaskUpdateTool, json!({"task_id": second, "addBlocks": [first]})).await;
+        assert!(cyc.is_error && cyc.content.contains("cycle"), "{}", cyc.content);
+        let third = create(None, json!({"subject": "ex third", "description": "d", "blocked_by": [second]})).await;
+        let cyc = run(&TaskUpdateTool, json!({"task_id": first, "addBlockedBy": [third]})).await;
+        assert!(cyc.is_error, "a longer cycle is refused too: {}", cyc.content);
+
+        // TaskGet / TaskOutput are team-scoped.
+        let other = run_as("ex-z@other", &TaskGetTool, json!({"task_id": job})).await;
+        assert!(other.is_error && other.content.contains("belongs to team 'ex-team'"), "{}", other.content);
+        let other = run_as("ex-z@other", &TaskOutputTool, json!({"task_id": job})).await;
+        assert!(other.is_error, "{}", other.content);
+
+        // Concurrent claims of one free task: exactly one winner.
+        let free = create(None, json!({"subject": "ex race", "description": "d"})).await;
+        let mut handles = Vec::new();
+        for (i, agent) in ["ex-a@ex", "ex-b@ex"].iter().cycle().take(8).enumerate() {
+            let free = free.clone();
+            let agent = agent.to_string();
+            handles.push(tokio::spawn(async move {
+                let _ = i;
+                run_as(&agent, &TaskUpdateTool, json!({"task_id": free, "status": "in_progress"})).await
+            }));
+        }
+        let mut winners = std::collections::HashSet::new();
+        for h in handles {
+            let r = h.await.unwrap();
+            if !r.is_error && r.content.contains("\"status\"") {
+                winners.insert(task(&free).owner.clone());
+            }
+        }
+        assert_eq!(winners.len(), 1, "one owner for the task: {winners:?}");
     }
 
     #[tokio::test]
