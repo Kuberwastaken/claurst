@@ -1,21 +1,30 @@
-// SendMessageTool: send a message to another agent or broadcast to all.
+// SendMessageTool: send a message to another agent or broadcast to a team.
 //
 // In the TypeScript version this uses a complex mailbox/swarm system with
-// process-level sockets. The Rust port uses a simpler in-process DashMap
-// inbox that works for sub-agents spawned via AgentTool.
+// process-level sockets. The Rust port delivers through the live agent
+// registry: `to` is resolved to an agent by id or name, and the message goes
+// to that agent's own input queue through the same delivery the user's
+// messages get (claurst_core::agent_registry::AgentMessenger, implemented by
+// the query crate's agent session): a running agent gets it after its current
+// tool calls, a finished one is resumed with its full history. An unknown
+// name is an error listing the valid names. `to: "*"` reaches every live
+// member of the caller's team (every live agent when the caller is not in a
+// team).
 //
-// Messages are stored keyed by recipient name. Other agents can check
-// their inbox by calling drain_inbox() or peek_inbox().
+// Every delivered message is also recorded in a small per-recipient inbox
+// (drain_inbox() / peek_inbox(), kept for API compatibility; nothing in the
+// tree reads it, and it is bounded so it cannot grow without limit).
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
+use claurst_core::agent_registry::{current_agent_id, global_agent_registry, AgentEntry, AgentRegistry};
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
-// In-process inbox
+// In-process inbox (record of delivered messages)
 // ---------------------------------------------------------------------------
 
 /// A single message in the inbox.
@@ -27,17 +36,100 @@ pub struct AgentMessage {
     pub timestamp: u64,
 }
 
-/// Global inbox: recipient_id → queued messages.
+/// Messages kept per recipient in the inbox record (oldest dropped first).
+pub const INBOX_LIMIT: usize = 50;
+
+/// Global inbox: recipient_id → delivered messages (the newest
+/// [`INBOX_LIMIT`]).
 static INBOX: Lazy<DashMap<String, Vec<AgentMessage>>> = Lazy::new(DashMap::new);
 
-/// Remove and return all messages queued for `recipient`.
+/// Remove and return all messages recorded for `recipient`.
 pub fn drain_inbox(recipient: &str) -> Vec<AgentMessage> {
     INBOX.remove(recipient).map(|(_, v)| v).unwrap_or_default()
 }
 
-/// Read (without removing) all messages queued for `recipient`.
+/// Read (without removing) all messages recorded for `recipient`.
 pub fn peek_inbox(recipient: &str) -> Vec<AgentMessage> {
     INBOX.get(recipient).map(|v| v.clone()).unwrap_or_default()
+}
+
+fn record(msg: AgentMessage) {
+    let mut queue = INBOX.entry(msg.to.clone()).or_default();
+    queue.push(msg);
+    let excess = queue.len().saturating_sub(INBOX_LIMIT);
+    if excess > 0 {
+        queue.drain(..excess);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recipient resolution
+// ---------------------------------------------------------------------------
+
+/// How `to` resolved.
+#[derive(Debug)]
+pub enum Recipient {
+    /// One agent.
+    Agent(Box<AgentEntry>),
+    /// Nothing matched; the reason, listing the valid names.
+    Unknown(String),
+}
+
+/// `name (id, status)` lines for the agents that can be messaged.
+fn valid_names(entries: &[AgentEntry]) -> String {
+    if entries.is_empty() {
+        return "no agents are running or recently finished".to_string();
+    }
+    entries
+        .iter()
+        .map(|e| format!("{} (id {}, {})", e.name, e.id, e.status.label()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolve `to` against `registry`: an agent id, else an exact name, else a
+/// case-insensitive name. Among several agents with that name, a running
+/// one is preferred; several running ones are ambiguous (use the id).
+pub fn resolve_recipient(registry: &AgentRegistry, to: &str, sender: Option<&str>) -> Recipient {
+    let to = to.trim();
+    let candidates: Vec<AgentEntry> = registry
+        .snapshot()
+        .into_iter()
+        .filter(|e| Some(e.id.as_str()) != sender)
+        .collect();
+    if let Some(entry) = candidates.iter().find(|e| e.id == to) {
+        return Recipient::Agent(Box::new(entry.clone()));
+    }
+    let mut named: Vec<&AgentEntry> = candidates.iter().filter(|e| e.name == to).collect();
+    if named.is_empty() {
+        named = candidates
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(to))
+            .collect();
+    }
+    let live: Vec<&AgentEntry> = named
+        .iter()
+        .copied()
+        .filter(|e| !e.status.is_terminal())
+        .collect();
+    let pick: Vec<&AgentEntry> = if live.is_empty() { named } else { live };
+    match pick.as_slice() {
+        [one] => Recipient::Agent(Box::new((*one).clone())),
+        [] => Recipient::Unknown(format!(
+            "No agent named or with id '{}'. Valid names: {}.",
+            to,
+            valid_names(&candidates)
+        )),
+        several => Recipient::Unknown(format!(
+            "Several agents are named '{}': {}. Use the agent id.",
+            to,
+            several
+                .iter()
+                .map(|e| format!("id {} ({})", e.id, e.status.label()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -48,7 +140,7 @@ pub struct SendMessageTool;
 
 #[derive(Debug, Deserialize)]
 struct SendMessageInput {
-    /// Recipient name, or "*" for broadcast.
+    /// Recipient agent id or name, or "*" for broadcast.
     to: String,
     /// Message body.
     message: String,
@@ -57,14 +149,24 @@ struct SendMessageInput {
     summary: Option<String>,
 }
 
+/// The first `max` characters of `text` (never splits a character).
+fn preview_of(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
 #[async_trait]
 impl Tool for SendMessageTool {
     fn name(&self) -> &str { "SendMessage" }
 
     fn description(&self) -> &str {
-        "Send a message to another agent by name, or broadcast to all active agents with to=\"*\". \
-         Recipients accumulate messages in their inbox and can retrieve them. \
-         Use this for coordination between concurrent sub-agents."
+        "Send a message to another agent by name or id, or broadcast to your team with to=\"*\". \
+         A running agent gets the message after its current tool calls; an agent that has \
+         finished is resumed with its full history and the message. Unknown names are an error \
+         listing the valid names. Use this for coordination between concurrent sub-agents."
     }
 
     fn permission_level(&self) -> PermissionLevel { PermissionLevel::None }
@@ -75,7 +177,7 @@ impl Tool for SendMessageTool {
             "properties": {
                 "to": {
                     "type": "string",
-                    "description": "Recipient agent name or session ID. Use \"*\" to broadcast to all."
+                    "description": "Recipient agent name or id. Use \"*\" to broadcast to every live member of your team."
                 },
                 "message": {
                     "type": "string",
@@ -99,51 +201,283 @@ impl Tool for SendMessageTool {
         if params.message.is_empty() {
             return ToolResult::error("Message cannot be empty.".to_string());
         }
+        if params.to.trim().is_empty() {
+            return ToolResult::error("`to` cannot be empty: give an agent name or id, or \"*\".".to_string());
+        }
 
+        let registry = global_agent_registry();
+        let sender_id = current_agent_id();
+        let sender = sender_id.as_deref().and_then(|id| registry.get(id));
+        let sender_label = match &sender {
+            Some(e) => format!("agent {} (id {})", e.name, e.id),
+            None => "the main session".to_string(),
+        };
+        let from = sender_id.clone().unwrap_or_else(|| ctx.session_id.clone());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-
-        let msg = AgentMessage {
-            from: ctx.session_id.clone(),
-            to: params.to.clone(),
-            content: params.message.clone(),
-            timestamp: now,
-        };
-
+        // The recipient sees who wrote; the text itself is unchanged.
+        let body = format!("[Message from {}]\n{}", sender_label, params.message);
         let preview = params
             .summary
-            .as_deref()
-            .unwrap_or_else(|| {
-                let s = params.message.as_str();
-                &s[..s.len().min(60)]
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| preview_of(&params.message, 60));
+
+        let deliver = |entry: &AgentEntry| -> Result<String, String> {
+            let messenger = registry.messenger(&entry.id).ok_or_else(|| {
+                format!("{} (id {}) cannot receive messages (no live session).", entry.name, entry.id)
+            })?;
+            let outcome = messenger.send_message(&body)?;
+            record(AgentMessage {
+                from: from.clone(),
+                to: entry.id.clone(),
+                content: params.message.clone(),
+                timestamp: now,
             });
+            Ok(outcome)
+        };
 
-        if params.to == "*" {
-            // Broadcast: deliver to every existing inbox key
-            let recipients: Vec<String> = INBOX.iter().map(|e| e.key().clone()).collect();
-
-            if recipients.is_empty() {
-                return ToolResult::success(
-                    "Broadcast queued (no active recipient inboxes yet).".to_string(),
-                );
+        if params.to.trim() == "*" {
+            // Broadcast: every live member of the caller's team (every live
+            // agent when the caller is not in a team), never the caller.
+            let team = sender.as_ref().and_then(|e| e.team_id.clone());
+            let targets: Vec<AgentEntry> = registry
+                .snapshot()
+                .into_iter()
+                .filter(|e| !e.status.is_terminal())
+                .filter(|e| Some(e.id.as_str()) != sender_id.as_deref())
+                .filter(|e| team.is_none() || e.team_id == team)
+                .collect();
+            if targets.is_empty() {
+                return ToolResult::error(match team {
+                    Some(team) => format!("No other live members of team '{}' to broadcast to.", team),
+                    None => "No live agents to broadcast to.".to_string(),
+                });
             }
-
-            for key in &recipients {
-                INBOX.entry(key.clone()).or_default().push(msg.clone());
+            let mut delivered = Vec::new();
+            let mut failed = Vec::new();
+            for entry in &targets {
+                match deliver(entry) {
+                    Ok(_) => delivered.push(entry.name.clone()),
+                    Err(reason) => failed.push(reason),
+                }
             }
-
-            return ToolResult::success(format!(
-                "Broadcast to {} agent(s): {}",
-                recipients.len(),
+            if delivered.is_empty() {
+                return ToolResult::error(format!("Broadcast not delivered: {}", failed.join(" ")));
+            }
+            let mut text = format!(
+                "Broadcast to {} agent(s) ({}): {}",
+                delivered.len(),
+                delivered.join(", "),
                 preview
-            ));
+            );
+            if !failed.is_empty() {
+                text.push_str(&format!("\nNot delivered: {}", failed.join(" ")));
+            }
+            return ToolResult::success(text);
         }
 
-        // Directed message
-        INBOX.entry(params.to.clone()).or_default().push(msg);
+        // Directed message.
+        match resolve_recipient(&registry, &params.to, sender_id.as_deref()) {
+            Recipient::Unknown(reason) => {
+                if sender_id.as_deref().is_some_and(|me| me == params.to.trim())
+                    || sender.as_ref().is_some_and(|e| e.name == params.to.trim())
+                {
+                    return ToolResult::error("You cannot send a message to yourself.".to_string());
+                }
+                ToolResult::error(reason)
+            }
+            Recipient::Agent(entry) => match deliver(&entry) {
+                Ok(outcome) => ToolResult::success(format!("{} ({})", outcome, preview)),
+                Err(reason) => ToolResult::error(reason),
+            },
+        }
+    }
+}
 
-        ToolResult::success(format!("Message sent to '{}': {}", params.to, preview))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claurst_core::agent_registry::{AgentKind, AgentMessenger, AgentSpec, AgentStatus};
+    use claurst_core::cost::CostTracker;
+    use std::sync::Arc;
+
+    struct Recorder(parking_lot::Mutex<Vec<String>>);
+    impl AgentMessenger for Recorder {
+        fn send_message(&self, text: &str) -> Result<String, String> {
+            self.0.lock().push(text.to_string());
+            Ok("queued".to_string())
+        }
+    }
+
+    fn registry_with(entries: &[(&str, &str, AgentStatus)]) -> AgentRegistry {
+        let r = AgentRegistry::default();
+        for (id, name, status) in entries {
+            r.register(AgentSpec::new(*id, *name, AgentKind::Background), CostTracker::new());
+            if status.is_terminal() {
+                r.finish(id, status.clone(), None);
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn recipients_resolve_by_id_then_name_and_unknown_names_list_the_valid_ones() {
+        let r = registry_with(&[
+            ("id-1", "parser fixer", AgentStatus::Running),
+            ("id-2", "Docs Writer", AgentStatus::Done),
+            ("id-3", "twin", AgentStatus::Done),
+            ("id-4", "twin", AgentStatus::Running),
+            ("id-5", "pair", AgentStatus::Running),
+            ("id-6", "pair", AgentStatus::Running),
+        ]);
+        let id_of = |to: &str| match resolve_recipient(&r, to, None) {
+            Recipient::Agent(e) => e.id,
+            Recipient::Unknown(reason) => panic!("{to}: {reason}"),
+        };
+        assert_eq!(id_of("id-2"), "id-2");
+        assert_eq!(id_of("parser fixer"), "id-1");
+        assert_eq!(id_of("docs writer"), "id-2", "names match case-insensitively");
+        assert_eq!(id_of("twin"), "id-4", "the running one of two with that name");
+        match resolve_recipient(&r, "pair", None) {
+            Recipient::Unknown(reason) => assert!(reason.contains("Use the agent id"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        match resolve_recipient(&r, "nobody", None) {
+            Recipient::Unknown(reason) => {
+                assert!(reason.contains("No agent named or with id 'nobody'"), "{reason}");
+                assert!(reason.contains("parser fixer (id id-1, running)"), "{reason}");
+                assert!(reason.contains("Docs Writer (id id-2, done)"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The sender itself is never a recipient.
+        assert!(matches!(resolve_recipient(&r, "id-1", Some("id-1")), Recipient::Unknown(_)));
+    }
+
+    #[test]
+    fn the_inbox_record_is_bounded() {
+        for i in 0..(INBOX_LIMIT + 7) {
+            record(AgentMessage {
+                from: "a".into(),
+                to: "bounded-recipient".into(),
+                content: format!("m{i}"),
+                timestamp: 0,
+            });
+        }
+        let kept = peek_inbox("bounded-recipient");
+        assert_eq!(kept.len(), INBOX_LIMIT);
+        assert_eq!(kept.first().unwrap().content, "m7", "oldest dropped first");
+        assert_eq!(drain_inbox("bounded-recipient").len(), INBOX_LIMIT);
+        assert!(peek_inbox("bounded-recipient").is_empty());
+    }
+
+    #[test]
+    fn previews_never_split_characters() {
+        assert_eq!(preview_of("héllo", 2), "hé…");
+        assert_eq!(preview_of("ok", 60), "ok");
+    }
+
+    fn ctx() -> ToolContext {
+        use claurst_core::config::Config;
+        use claurst_core::permissions::AutoPermissionHandler;
+        use std::sync::atomic::AtomicUsize;
+        ToolContext {
+            working_dir: std::path::PathBuf::from("."),
+            permission_mode: claurst_core::config::PermissionMode::Default,
+            permission_handler: Arc::new(AutoPermissionHandler {
+                mode: claurst_core::config::PermissionMode::Default,
+            }),
+            cost_tracker: CostTracker::new(),
+            session_id: "test-send".to_string(),
+            file_history: Arc::new(parking_lot::Mutex::new(
+                claurst_core::file_history::FileHistory::new(),
+            )),
+            current_turn: Arc::new(AtomicUsize::new(0)),
+            non_interactive: true,
+            mcp_manager: None,
+            config: Config::default(),
+            managed_agent_config: None,
+            completion_notifier: None,
+            pending_permissions: None,
+            permission_manager: None,
+            user_question_tx: None,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            batch_rejection: Default::default(),
+        }
+    }
+
+    /// Register a team member in the process registry with a recording
+    /// messenger (unique ids/names per test).
+    fn member(id: &str, name: &str, team: &str) -> Arc<Recorder> {
+        let registry = global_agent_registry();
+        registry.register(AgentSpec::new(id, name, AgentKind::Team).team(team), CostTracker::new());
+        let recorder = Arc::new(Recorder(parking_lot::Mutex::new(Vec::new())));
+        registry.set_messenger(id, recorder.clone());
+        recorder
+    }
+
+    /// T6: the tool resolves `to` by name or id and hands the message to
+    /// that agent's messenger (the session's delivery), with the sender
+    /// named; broadcast reaches every live member of the caller's team.
+    #[tokio::test]
+    async fn the_tool_delivers_by_name_or_id_and_broadcasts_to_the_team() {
+        use claurst_core::agent_registry::scope_agent;
+        let lead_inbox = member("sm-lead@sm-team", "sm lead", "sm-team");
+        let alice = member("sm-a@sm-team", "sm alice", "sm-team");
+        let bob = member("sm-b@sm-team", "sm bob", "sm-team");
+        let outsider = member("sm-x@other", "sm outsider", "sm-other-team");
+        global_agent_registry().register(
+            AgentSpec::new("sm-gone@sm-team", "sm gone", AgentKind::Team).team("sm-team"),
+            CostTracker::new(),
+        );
+        global_agent_registry().finish("sm-gone@sm-team", AgentStatus::Done, None);
+
+        // From the main session, by name.
+        let result = SendMessageTool
+            .execute(json!({"to": "sm alice", "message": "check the parser"}), &ctx())
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(alice.0.lock().as_slice(), ["[Message from the main session]\ncheck the parser"]);
+
+        // From a member, by id; the sender is named.
+        let result = scope_agent(
+            "sm-a@sm-team".to_string(),
+            SendMessageTool.execute(json!({"to": "sm-b@sm-team", "message": "done with A"}), &ctx()),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(bob.0.lock().last().unwrap(), "[Message from agent sm alice (id sm-a@sm-team)]\ndone with A");
+        assert_eq!(peek_inbox("sm-b@sm-team").last().unwrap().from, "sm-a@sm-team");
+
+        // Broadcast from alice: the live members of her team, not herself,
+        // not the finished member, not the other team.
+        let result = scope_agent(
+            "sm-a@sm-team".to_string(),
+            SendMessageTool.execute(json!({"to": "*", "message": "sync up"}), &ctx()),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("Broadcast to 2 agent(s)"), "{}", result.content);
+        assert!(bob.0.lock().last().unwrap().ends_with("sync up"));
+        assert!(lead_inbox.0.lock().last().unwrap().ends_with("sync up"));
+        assert_eq!(alice.0.lock().len(), 1, "not to herself");
+        assert!(outsider.0.lock().is_empty(), "not to another team");
+
+        // Unknown names are an error listing the valid ones; nothing sent.
+        let result = SendMessageTool
+            .execute(json!({"to": "sm nobody", "message": "hello?"}), &ctx())
+            .await;
+        assert!(result.is_error);
+        assert!(result.content.contains("Valid names:") && result.content.contains("sm alice"), "{}", result.content);
+        // Messaging yourself is refused.
+        let result = scope_agent(
+            "sm-a@sm-team".to_string(),
+            SendMessageTool.execute(json!({"to": "sm alice", "message": "me"}), &ctx()),
+        )
+        .await;
+        assert!(result.is_error && result.content.contains("yourself"), "{}", result.content);
     }
 }

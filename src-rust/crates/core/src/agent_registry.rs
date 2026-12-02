@@ -165,6 +165,17 @@ impl AgentUsage {
 /// A type-erased shared handle stored on an entry (see [`AgentHandles`]).
 pub type AgentHandle = Arc<dyn Any + Send + Sync>;
 
+/// Delivers a message to one agent: the same delivery the user's messages
+/// get (queued after its current tool calls, or resuming it with its
+/// history once it finished). Implemented by the query crate's agent
+/// session and attached to the entry, so tools (the model-side
+/// SendMessage) can reach agents without depending on the query crate.
+pub trait AgentMessenger: Send + Sync {
+    /// Send `text` to the agent. `Ok` describes how it was delivered;
+    /// `Err` says why nothing was sent.
+    fn send_message(&self, text: &str) -> Result<String, String>;
+}
+
 /// Live control handles for one agent. The registry stores them and hands
 /// them out; it never interprets the input-queue or transcript handles, so
 /// the crates that own those types (query, tui) can attach them without the
@@ -179,6 +190,8 @@ pub struct AgentHandles {
     pub transcript: Option<AgentHandle>,
     /// The agent's conversation driver (full history, resume, interrupt).
     pub session: Option<AgentHandle>,
+    /// Delivers messages to the agent (the model-side SendMessage path).
+    pub messenger: Option<Arc<dyn AgentMessenger>>,
 }
 
 impl std::fmt::Debug for AgentHandles {
@@ -188,6 +201,7 @@ impl std::fmt::Debug for AgentHandles {
             .field("input_queue", &self.input_queue.is_some())
             .field("transcript", &self.transcript.is_some())
             .field("session", &self.session.is_some())
+            .field("messenger", &self.messenger.is_some())
             .finish()
     }
 }
@@ -797,6 +811,16 @@ impl AgentRegistry {
         handle.downcast::<T>().ok()
     }
 
+    /// Attach the agent's message delivery (see [`AgentMessenger`]).
+    pub fn set_messenger(&self, id: &str, messenger: Arc<dyn AgentMessenger>) -> bool {
+        self.set_handle(id, |h| h.messenger = Some(messenger))
+    }
+
+    /// The agent's message delivery, if attached.
+    pub fn messenger(&self, id: &str) -> Option<Arc<dyn AgentMessenger>> {
+        self.entries.read().get(id)?.handles.messenger.clone()
+    }
+
     /// Handles stay settable after the agent ended (a finished agent's
     /// transcript is still worth opening), unlike progress fields.
     fn set_handle(&self, id: &str, f: impl FnOnce(&mut AgentHandles)) -> bool {
@@ -1288,6 +1312,30 @@ mod tests {
         assert!(r.reopen("a"));
         assert!(r.generation("a").unwrap() > third);
         assert!(!r.adopt_with_cancel_token("missing", CancellationToken::new()));
+    }
+
+    #[test]
+    fn messenger_slot_delivers_and_is_settable_after_end() {
+        struct Echo;
+        impl AgentMessenger for Echo {
+            fn send_message(&self, text: &str) -> Result<String, String> {
+                if text.is_empty() {
+                    Err("empty".into())
+                } else {
+                    Ok(format!("got {text}"))
+                }
+            }
+        }
+        let r = reg();
+        r.register_at(AgentSpec::new("a", "x", AgentKind::Team), CostTracker::new(), t0());
+        assert!(r.messenger("a").is_none());
+        r.finish_at("a", AgentStatus::Done, None, t0());
+        assert!(r.set_messenger("a", Arc::new(Echo)));
+        let m = r.messenger("a").unwrap();
+        assert_eq!(m.send_message("hi"), Ok("got hi".to_string()));
+        assert!(m.send_message("").is_err());
+        assert!(!r.set_messenger("missing", Arc::new(Echo)));
+        assert!(format!("{:?}", r.get("a").unwrap().handles).contains("messenger: true"));
     }
 
     #[test]

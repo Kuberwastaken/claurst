@@ -656,14 +656,17 @@ struct TaskStopInput {
 #[async_trait]
 impl Tool for TaskStopTool {
     fn name(&self) -> &str { claurst_core::constants::TOOL_NAME_TASK_STOP }
-    fn description(&self) -> &str { "Stop a running background task." }
+    fn description(&self) -> &str {
+        "Stop a running sub-agent (by its agent id; the agents it started stop with it) or a \
+         running background task (e.g. a background shell command)."
+    }
     fn permission_level(&self) -> PermissionLevel { PermissionLevel::Execute }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "task_id": { "type": "string", "description": "ID of the task to stop" }
+                "task_id": { "type": "string", "description": "ID of the agent or task to stop" }
             },
             "required": ["task_id"]
         })
@@ -675,6 +678,22 @@ impl Tool for TaskStopTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
         };
 
+        // Agents and background tasks: the same stop path as `monitor
+        // cancel` (the agent's registry cancel token).
+        let outcome = crate::monitor_tool::stop_agent_or_task(&params.task_id);
+        if let crate::monitor_tool::StopOutcome::Stopped(message) = &outcome {
+            return ToolResult::success(serde_json::to_string_pretty(&json!({
+                "message": message,
+                "task_id": params.task_id,
+            })).unwrap_or_default());
+        }
+        if !TASK_STORE.contains_key(&params.task_id) {
+            if let crate::monitor_tool::StopOutcome::NotRunning(reason) = outcome {
+                return ToolResult::error(reason);
+            }
+        }
+
+        // Entries of the task list (the store TaskCreate writes).
         match TASK_STORE.get_mut(&params.task_id) {
             Some(mut task) => {
                 if task.status != TaskStatus::Running && task.status != TaskStatus::InProgress {

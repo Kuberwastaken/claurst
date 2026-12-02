@@ -39,7 +39,8 @@ use crate::{
 };
 use claurst_api::AnthropicClient;
 use claurst_core::agent_registry::{
-    scope_agent, AgentKind, AgentRegistry, AgentSpec, AgentStatus, MESSAGED_RETENTION,
+    scope_agent, AgentKind, AgentMessenger, AgentRegistry, AgentSpec, AgentStatus,
+    MESSAGED_RETENTION,
 };
 use claurst_core::cost::CostTracker;
 use claurst_core::types::Message;
@@ -223,6 +224,7 @@ impl AgentSession {
             .set_input_queue(id, Arc::new(self.queue.clone()));
         self.registry.set_transcript(id, self.transcript.clone());
         self.registry.set_session(id, self.clone());
+        self.registry.set_messenger(id, Arc::new(SessionMessenger(self.clone())));
     }
 
     /// Cancel the agent's current turn only (Esc in its view). The run then
@@ -529,6 +531,29 @@ impl AgentSession {
         // A background agent's monitor entry gets the new result and status.
         if claurst_core::tasks::global_registry().get(&id).is_some() {
             crate::agent_tool::report_background_completion(&id, self.name(), &outcome, None);
+        }
+    }
+}
+
+/// The model-side SendMessage path: the same delivery as a message the user
+/// types in the agent's view (queued after its current tool calls, or
+/// resuming it with its history when it has finished).
+struct SessionMessenger(Arc<AgentSession>);
+
+impl AgentMessenger for SessionMessenger {
+    fn send_message(&self, text: &str) -> Result<String, String> {
+        let name = self.0.name().to_string();
+        match self.0.deliver(text, DeliveryMode::Queued) {
+            Delivery::Queued | Delivery::SentNow => Ok(format!(
+                "Delivered to {name}: it gets the message after its current tool calls."
+            )),
+            Delivery::Resumed => Ok(format!(
+                "{name} had finished; it was resumed with its full history and the message."
+            )),
+            Delivery::AfterStop => Ok(format!(
+                "{name} is being stopped; it will resume with the message once it has stopped."
+            )),
+            Delivery::Refused(reason) => Err(reason),
         }
     }
 }

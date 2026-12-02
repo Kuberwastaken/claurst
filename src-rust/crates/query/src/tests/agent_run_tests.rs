@@ -1241,3 +1241,107 @@ async fn a_cut_off_tool_call_is_answered_before_a_resume() {
         .unwrap_or_else(|| panic!("{texts:#?}"));
     assert!(message_at > call + 1, "the message comes after the answered call: {texts:#?}");
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3: model-side SendMessage and TaskStop through the registry
+// ---------------------------------------------------------------------------
+
+/// T6: the model-side SendMessage reaches a running agent by NAME through
+/// its own queue (delivered after its current tool call, exactly like a
+/// message the user types) and resumes it with its history once it has
+/// finished; an unknown name is an error listing the valid names. TaskStop
+/// by id stops an agent through its registry cancel token.
+#[tokio::test(flavor = "multi_thread")]
+async fn model_side_send_message_by_name_and_task_stop_by_id() {
+    use claurst_tools::Tool as _;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (address, bodies) = serve_recorded(vec![
+        Step::Gated(
+            gate.clone(),
+            Box::new(Step::Tool { name: "Glob", args: r#"{"pattern":"*.nothing"}"# }),
+        ),
+        Step::Text("noted the v2 schema"),
+        Step::Text("the schema is v2"),
+    ])
+    .await;
+    let ctx = context_for(address);
+    let id = start_background(&ctx, "p3 send target").await;
+    wait_requests(&bodies, 1).await;
+
+    // Running: by name, queued behind its tool call.
+    let sent = claurst_tools::SendMessageTool
+        .execute(json!({"to": "p3 send target", "message": "use the v2 schema"}), &ctx)
+        .await;
+    assert!(!sent.is_error, "{}", sent.content);
+    assert!(sent.content.contains("after its current tool calls"), "{}", sent.content);
+    let session = session_of(&id);
+    assert_eq!(session.pending_messages().len(), 1);
+    assert!(session.pending_messages()[0].ends_with("use the v2 schema"));
+    gate.notify_one();
+    let done = wait_for("p3 send target", |e| e.status.is_terminal()).await;
+    assert_eq!(done.status, AgentStatus::Done);
+    let second = request_texts(&bodies.lock().unwrap()[1]);
+    let tool = second.iter().position(|t| t.starts_with("tool:")).expect("tool result");
+    let message = position_of(&second, "use the v2 schema");
+    assert!(tool < message, "after the tool result: {second:#?}");
+    assert!(second[message].contains("[Message from the main session]"), "{second:#?}");
+
+    // Finished: the message resumes it under the same id, with history.
+    let sent = claurst_tools::SendMessageTool
+        .execute(json!({"to": "P3 SEND TARGET", "message": "which schema?"}), &ctx)
+        .await;
+    assert!(!sent.is_error, "{}", sent.content);
+    assert!(sent.content.contains("resumed"), "{}", sent.content);
+    wait_requests(&bodies, 3).await;
+    let resumed = wait_for("p3 send target", |e| e.status.is_terminal()).await;
+    assert_eq!((resumed.id.as_str(), resumed.status.clone()), (id.as_str(), AgentStatus::Done));
+    let third = request_texts(&bodies.lock().unwrap()[2]);
+    assert!(position_of(&third, "noted the v2 schema") < position_of(&third, "which schema?"), "{third:#?}");
+
+    // Unknown names: an error listing the valid names; nothing delivered.
+    let unknown = claurst_tools::SendMessageTool
+        .execute(json!({"to": "p3 nobody", "message": "hello"}), &ctx)
+        .await;
+    assert!(unknown.is_error);
+    assert!(unknown.content.contains("p3 send target"), "{}", unknown.content);
+
+    // TaskStop by id: stops the agent through its registry token; the
+    // monitor store marks it cancelled (no wake-up).
+    let (address, _bodies) = serve_recorded(vec![Step::Hang]).await;
+    let ctx = context_for(address);
+    let stop_id = start_background(&ctx, "p3 stop target").await;
+    wait_for("p3 stop target", |e| e.status == AgentStatus::Running).await;
+    let stopped = claurst_tools::TaskStopTool
+        .execute(json!({"task_id": stop_id}), &ctx)
+        .await;
+    assert!(!stopped.is_error, "{}", stopped.content);
+    assert!(stopped.content.contains("Stopping agent p3 stop target"), "{}", stopped.content);
+    let ended = wait_for("p3 stop target", |e| e.status.is_terminal()).await;
+    assert_eq!(ended.status, AgentStatus::Stopped);
+    assert_eq!(
+        claurst_core::tasks::global_registry().get(&stop_id).unwrap().status,
+        claurst_core::tasks::TaskStatus::Cancelled
+    );
+    let again = claurst_tools::TaskStopTool
+        .execute(json!({"task_id": stop_id}), &ctx)
+        .await;
+    assert!(again.is_error && again.content.contains("already ended"), "{}", again.content);
+    // A sync agent (no monitor entry) stops the same way, through monitor
+    // cancel too: one stop path.
+    let (address, _bodies) = serve_recorded(vec![Step::Hang]).await;
+    let ctx = context_for(address);
+    let sync_ctx = ctx.clone();
+    let sync = tokio::spawn(async move {
+        crate::agent_tool::AgentTool
+            .execute(agent_input("p3 sync stop target", false), &sync_ctx)
+            .await
+    });
+    let sync_entry = wait_for("p3 sync stop target", |e| e.status == AgentStatus::Running).await;
+    let cancelled = claurst_tools::MonitorTool
+        .execute(json!({"action": "cancel", "task_id": sync_entry.id}), &ctx)
+        .await;
+    assert!(!cancelled.is_error, "{}", cancelled.content);
+    let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap().unwrap();
+    assert!(result.is_error && result.content.contains("cancelled"), "{}", result.content);
+    assert_eq!(entry_named("p3 sync stop target").unwrap().status, AgentStatus::Stopped);
+}
