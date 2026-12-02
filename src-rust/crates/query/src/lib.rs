@@ -30,9 +30,11 @@ pub mod sanitize;
 pub mod session_memory;
 
 mod runner;
+#[cfg(test)]
+pub use agent_events::subscribe_agent_events;
 pub use agent_events::{
     agent_cost_tracker, apply_query_event, publish_agent_event, status_for_outcome,
-    subscribe_agent_events, AgentEvent, AgentEventKind, AgentRun, ProgressState,
+    AgentEvent, AgentEventKind, AgentRun, ProgressState,
 };
 pub use agent_session::{AgentSession, Delivery, DeliveryMode, ResumeContext};
 pub use agent_tool::{init_team_swarm_runner, AgentTool};

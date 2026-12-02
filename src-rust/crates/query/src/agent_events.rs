@@ -1,4 +1,4 @@
-//! Per-agent event bus and run lifecycle for sub-agents.
+//! Run lifecycle for sub-agents.
 //!
 //! Every sub-agent (sync, background, team member) runs through an
 //! [`AgentRun`]: it registers the agent in the core
@@ -7,17 +7,21 @@
 //! and marks the agent finished when the loop returns (or is dropped).
 //!
 //! A forwarder task turns the loop's [`QueryEvent`]s into registry progress
-//! (current activity, turns, tool calls) and republishes them, tagged with the
-//! agent id, on a process-wide broadcast bus ([`subscribe_agent_events`]).
-//! Token usage needs no event: the loop adds it to the per-agent tracker,
-//! which forwards it to the session tracker.
+//! (current activity, turns, tool calls) and appends them to the agent's
+//! transcript store ([`AgentTranscript`]) when it has one. Those two are the
+//! only consumers: the panel, `/tasks` and the agent view read the registry
+//! and the transcript. Token usage needs no event: the loop adds it to the
+//! per-agent tracker, which forwards it to the session tracker. The
+//! forwarder records the agent's end (registry, transcript) after its final
+//! drain, so the end is always recorded after the agent's last event, even
+//! when the run is dropped while `finish` waits.
 //!
-//! When the agent has a transcript store ([`AgentTranscript`]), the forwarder
-//! appends every event to it before republishing, so the store never depends
-//! on a bus subscriber keeping up. The forwarder also records the agent's end
-//! (registry, transcript, `Finished` event) after its final drain, so
-//! `Finished` is always the agent's last event on the bus, even when the run
-//! is dropped while `finish` waits.
+//! The events are also handed to [`publish_agent_event`], tagged with the
+//! agent id. In release builds that drops them: an earlier process-wide
+//! broadcast bus had no subscriber outside tests and was removed. Test
+//! builds keep a broadcast probe ([`subscribe_agent_events`], `cfg(test)`)
+//! so the tests can check the forwarder's event order (started first,
+//! finished last, a replaced run's leftovers dropped).
 
 use crate::agent_transcript::AgentTranscript;
 use crate::QueryEvent;
@@ -28,13 +32,16 @@ use claurst_core::agent_registry::{
 };
 use claurst_core::cost::{CostTracker, ModelPricing};
 use claurst_core::types::Role;
+#[cfg(test)]
 use once_cell::sync::Lazy;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, oneshot};
+#[cfg(test)]
+use tokio::sync::broadcast;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-/// Capacity of the agent event bus. A subscriber that falls further behind
-/// sees `RecvError::Lagged` and should re-read the registry.
+/// Capacity of the test-only event probe.
+#[cfg(test)]
 const BUS_CAPACITY: usize = 4096;
 
 /// Longest result preview kept on a finished registry entry.
@@ -68,17 +75,27 @@ pub enum AgentEventKind {
     Finished { status: AgentStatus, result: String },
 }
 
+#[cfg(test)]
 static AGENT_EVENTS: Lazy<broadcast::Sender<AgentEvent>> =
     Lazy::new(|| broadcast::channel(BUS_CAPACITY).0);
 
-/// Receive every agent's events from now on.
+/// Test probe: receive every agent's events from now on.
+#[cfg(test)]
 pub fn subscribe_agent_events() -> broadcast::Receiver<AgentEvent> {
     AGENT_EVENTS.subscribe()
 }
 
-/// Publish an event on the bus (dropped when nobody listens).
+/// Hand off an agent event. Test builds send it to the probe
+/// ([`subscribe_agent_events`]); release builds drop it (no consumer: the
+/// registry and the transcript were already updated).
+#[inline]
 pub fn publish_agent_event(event: AgentEvent) {
-    let _ = AGENT_EVENTS.send(event);
+    #[cfg(test)]
+    {
+        let _ = AGENT_EVENTS.send(event);
+    }
+    #[cfg(not(test))]
+    drop(event);
 }
 
 /// Build the per-agent cost tracker for an agent running `model`. It forwards
