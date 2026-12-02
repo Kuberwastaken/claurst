@@ -237,6 +237,48 @@ pub struct PendingPermissionStore {
     pub waiting: HashMap<String, PendingPermissionRequest>,
 }
 
+impl PendingPermissionStore {
+    /// Drop the requests whose tool call stopped waiting for an answer (it
+    /// was cancelled: Esc, a stopped agent): queued ones are discarded and
+    /// shown ones are returned by id so the UI can close their dialog.
+    pub fn withdraw_cancelled(&mut self) -> Vec<String> {
+        let open = |p: &PendingPermissionRequest| p.decision_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+        self.queue.retain(open);
+        let closed: Vec<String> = self
+            .waiting
+            .iter()
+            .filter(|(_, pending)| !open(pending))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &closed {
+            self.waiting.remove(id);
+        }
+        closed
+    }
+}
+
+/// Wait (blocking) for the user's answer to a permission prompt, giving up
+/// when `cancel` fires: a stopped agent or a cancelled turn must not stay
+/// blocked behind a dialog. `None` means cancelled or no answer will come.
+fn wait_for_permission_decision(
+    mut rx: tokio::sync::oneshot::Receiver<PermissionDecision>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<PermissionDecision> {
+    use tokio::sync::oneshot::error::TryRecvError;
+    loop {
+        match rx.try_recv() {
+            Ok(decision) => return Some(decision),
+            Err(TryRecvError::Closed) => return None,
+            Err(TryRecvError::Empty) => {}
+        }
+        if cancel.is_cancelled() {
+            // Dropping the receiver closes the request: the UI withdraws it.
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Persistent shell state shared across Bash tool invocations within one session.
 ///
 /// The bash tool (`PtyBashTool`) reads and writes this state on every call so
@@ -781,6 +823,7 @@ impl ToolContext {
                 );
 
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                let request_tool_name = request.tool_name.clone();
                 queue.lock().queue.push_back(PendingPermissionRequest {
                     tool_use_id: format!(
                         "perm-{}-{}",
@@ -792,7 +835,16 @@ impl ToolContext {
                     decision_tx: Some(tx),
                 });
 
-                let decision = tokio::task::block_in_place(|| rx.blocking_recv());
+                let cancel = self.cancel_token.clone();
+                let decision =
+                    tokio::task::block_in_place(move || wait_for_permission_decision(rx, &cancel));
+                if decision.is_none() && self.cancel_token.is_cancelled() {
+                    return Err(claurst_core::error::ClaudeError::PermissionDenied(format!(
+                        "The '{}' call was cancelled while it waited for permission.",
+                        request_tool_name
+                    )));
+                }
+                let decision = decision.ok_or(());
                 match decision {
                     Ok(PermissionDecision::Allow | PermissionDecision::AllowPermanently) => Ok(PermissionGrant::User),
                     Ok(PermissionDecision::DenyWithFeedback(feedback)) => {
@@ -1249,6 +1301,50 @@ mod tests {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             batch_rejection: Default::default(),
         }
+    }
+
+    /// A permission prompt whose tool call is cancelled (Esc, a stopped
+    /// agent) stops blocking the call and is withdrawn from the UI's store,
+    /// instead of keeping a dialog on screen for a dead call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_call_stops_waiting_for_permission_and_is_withdrawn() {
+        let mut ctx = test_tool_context(Arc::new(AskPermissionHandler {
+            reason: "needs approval".to_string(),
+        }));
+        ctx.non_interactive = false;
+        let store = Arc::new(parking_lot::Mutex::new(PendingPermissionStore::default()));
+        ctx.pending_permissions = Some(store.clone());
+        let cancel = ctx.cancel_token.clone();
+        let call = tokio::spawn(async move { ctx.check_permission("Bash", "run something", false) });
+        // The UI shows the prompt: it moves from the queue to `waiting`.
+        let mut shown = None;
+        for _ in 0..200 {
+            shown = {
+                let mut s = store.lock();
+                s.queue.pop_front().map(|pending| {
+                    let id = pending.tool_use_id.clone();
+                    s.waiting.insert(id.clone(), pending);
+                    id
+                })
+            };
+            if shown.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let shown = shown.expect("the prompt was queued");
+        assert!(store.lock().withdraw_cancelled().is_empty(), "still waiting for an answer");
+        let started = std::time::Instant::now();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("the call stops waiting once cancelled")
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("cancelled while it waited for permission"), "{err}");
+        assert_eq!(store.lock().withdraw_cancelled(), vec![shown], "the dialog is withdrawn");
+        assert!(store.lock().waiting.is_empty());
     }
 
     /// #442: the spill directory is an allowed root for reads only.

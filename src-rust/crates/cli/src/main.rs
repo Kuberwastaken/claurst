@@ -3732,6 +3732,19 @@ async fn run_interactive(
             discard_turn_events = current_query.is_some();
         }
 
+        // A prompt whose tool call was cancelled meanwhile (Esc, a stopped
+        // agent) is withdrawn instead of staying on screen for a dead call.
+        let withdrawn = pending_permissions.lock().withdraw_cancelled();
+        if app
+            .permission_request
+            .as_ref()
+            .is_some_and(|shown| withdrawn.contains(&shown.tool_use_id))
+        {
+            app.permission_request = None;
+            app.status_message =
+                Some("Permission request withdrawn: its tool call was cancelled.".to_string());
+        }
+
         if app.permission_request.is_none() {
             loop {
                 let next_pending = pending_permissions.lock().queue.pop_front();
