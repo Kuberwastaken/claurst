@@ -1116,6 +1116,53 @@ fn render_captured_pty(
     }
 }
 
+/// Kills a spawned child's whole process tree when dropped (a cancelled
+/// tool call drops its future), unless disarmed after a normal exit. Used by
+/// the tools that spawn plain child processes (PowerShell, formatters); the
+/// child must be started with [`isolate_process_group`] on Unix so its
+/// descendants share its group. `kill_on_drop(true)` alone only kills the
+/// direct child.
+pub(crate) struct ChildTreeGuard {
+    #[cfg(unix)]
+    inner: UnixProcessGroupGuard,
+    #[cfg(windows)]
+    inner: WindowsProcessTreeGuard,
+}
+
+impl ChildTreeGuard {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        #[cfg(not(any(unix, windows)))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            inner: UnixProcessGroupGuard::new(pid),
+            #[cfg(windows)]
+            inner: WindowsProcessTreeGuard::new(pid),
+        }
+    }
+
+    /// The child exited on its own: nothing left to kill.
+    pub(crate) fn disarm(&mut self) {
+        #[cfg(any(unix, windows))]
+        self.inner.disarm();
+    }
+
+    /// Kill the tree now (timeout path).
+    pub(crate) fn kill_now(&mut self) {
+        #[cfg(any(unix, windows))]
+        self.inner.kill_now();
+    }
+}
+
+/// Start the child in its own process group (Unix) so [`ChildTreeGuard`]
+/// can kill it with its descendants; a no-op elsewhere.
+pub(crate) fn isolate_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
 // ---------------------------------------------------------------------------
 // Windows fallback (cmd.exe, no PTY)
 // ---------------------------------------------------------------------------
@@ -1478,53 +1525,177 @@ impl Tool for PtyBashTool {
 
         debug!(command = %params.command, "Executing bash command via PTY");
 
-        // ── Windows path (no PTY — use cmd.exe fallback) ─────────────────────
+        // The foreground run owns everything it uses, so Ctrl+B can hand it,
+        // still running, to a spawned task (see `move_command_to_background`).
+        let command = params.command.clone();
+        let shell_state = shell_state_arc.clone();
         #[cfg(windows)]
-        {
+        let run: std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>> = {
+            // ── Windows path (no PTY — use cmd.exe fallback) ─────────────────
             let effective_cwd = {
-                let state = shell_state_arc.lock();
+                let state = shell_state.lock();
                 state.cwd.clone().unwrap_or_else(|| ctx.working_dir.clone())
             };
-            return run_windows_fallback(
-                &params.command,
-                &effective_cwd,
-                timeout_dur,
-                timeout_ms,
-                &spill_dir,
-            )
-            .await;
-        }
-
+            let spill_dir = spill_dir.clone();
+            Box::pin(async move {
+                run_windows_fallback(&command, &effective_cwd, timeout_dur, timeout_ms, &spill_dir)
+                    .await
+            })
+        };
         // ── Unix PTY path ────────────────────────────────────────────────────
         #[cfg(unix)]
-        {
-            match crate::sandbox::profile_for(ctx, &params.command) {
-                Some(profile) => {
-                    run_pty_sandboxed(
-                        ctx,
-                        &profile,
-                        &params.command,
-                        &shell_state_arc,
-                        timeout_dur,
-                        timeout_ms,
-                        &spill_dir,
-                    )
-                    .await
+        let run: std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>> = {
+            let profile = crate::sandbox::profile_for(ctx, &params.command);
+            let run_ctx = ctx.clone();
+            let base_cwd = ctx.working_dir.clone();
+            let spill_dir = spill_dir.clone();
+            Box::pin(async move {
+                match profile {
+                    Some(profile) => {
+                        run_pty_sandboxed(
+                            &run_ctx,
+                            &profile,
+                            &command,
+                            &shell_state,
+                            timeout_dur,
+                            timeout_ms,
+                            &spill_dir,
+                        )
+                        .await
+                    }
+                    None => {
+                        run_pty_foreground(
+                            &command,
+                            &shell_state,
+                            &base_cwd,
+                            timeout_dur,
+                            timeout_ms,
+                            &spill_dir,
+                        )
+                        .await
+                    }
                 }
-                None => {
-                    run_pty_foreground(
-                        &params.command,
-                        &shell_state_arc,
-                        &ctx.working_dir,
-                        timeout_dur,
-                        timeout_ms,
-                        &spill_dir,
-                    )
-                    .await
+            })
+        };
+        // The run folds its final cwd/env into the session's shell state only
+        // while it is still a foreground command: once Ctrl+B moved it, its
+        // late end must not change where later commands run.
+        let write_back = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut run: std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>> =
+            Box::pin(STATE_WRITE_BACK.scope(write_back.clone(), run));
+
+        // A command the main session itself waits on is a foreground job:
+        // Ctrl+B moves it to the background. Commands run by a sub-agent are
+        // not (Ctrl+B moves the outermost job, the agent).
+        let foreground = claurst_core::agent_registry::current_agent_id()
+            .is_none()
+            .then(|| {
+                let short = &params.command[..params.command.floor_char_boundary(60)];
+                claurst_core::foreground_jobs::global_foreground_jobs()
+                    .register(format!("bash: {short}"))
+            });
+        match foreground {
+            Some(guard) => {
+                tokio::select! {
+                    result = &mut run => result,
+                    _ = guard.backgrounded() => {
+                        drop(guard);
+                        // The user asked for it: report back when it ends
+                        // unless wake-ups are switched off in the settings.
+                        let notifier = if ctx.config.shell_completion_wakeups(Some(true)) {
+                            ctx.completion_notifier.clone()
+                        } else {
+                            None
+                        };
+                        write_back.store(false, std::sync::atomic::Ordering::SeqCst);
+                        move_command_to_background(params.command, run, notifier, timeout_ms)
+                    }
                 }
             }
+            None => run.await,
         }
     }
+}
+
+/// Ctrl+B on a running foreground command: keep it running in a spawned
+/// task and return to the model at once, as if it had been started with
+/// `run_in_background`. The monitor tool sees it (and can cancel it, which
+/// drops the run); its output is sent to the session when it ends (when
+/// shell completion wake-ups are not switched off).
+///
+/// Its timeout stays the one it was started with, counted from its start:
+/// the same `timeout` limit a `run_in_background` command gets (that path
+/// takes the same parameter). It no longer writes its final cwd/env back
+/// into the session's shell state (see `STATE_WRITE_BACK`).
+fn move_command_to_background(
+    command: String,
+    run: std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>>,
+    notifier: Option<CompletionNotifier>,
+    timeout_ms: u64,
+) -> ToolResult {
+    let task_name = format!("bg: {}", &command[..command.floor_char_boundary(60)]);
+    let mut task = BackgroundTask::new(&task_name);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    task.cancel_token = Some(cancel.clone());
+    let task_id = global_registry().register(task);
+    let id = task_id.clone();
+    let command_clone = command.clone();
+    let notify = notifier.is_some();
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            result = run => Some(result),
+            _ = cancel.cancelled() => None,
+        };
+        let Some(result) = result else {
+            global_registry().update_status(&id, claurst_core::tasks::TaskStatus::Cancelled);
+            return;
+        };
+        global_registry().append_output(&id, &result.content);
+        if result.is_error {
+            let reason = result.content.lines().next().unwrap_or("failed").to_string();
+            global_registry().update_status(&id, claurst_core::tasks::TaskStatus::Failed(reason));
+        } else {
+            global_registry().complete(&id);
+        }
+        if let (Some(notifier), Some(task)) = (notifier, global_registry().get(&id)) {
+            if task.status != claurst_core::tasks::TaskStatus::Cancelled {
+                let state = task.status.to_string();
+                notifier.notify(crate::completion_notice(
+                    "background-shell",
+                    &[("id", &task.id), ("state", &state), ("command", &command_clone)],
+                    &task.render_output(),
+                ));
+            }
+        }
+    });
+    let follow_up = if notify {
+        "You will be notified with its output when it finishes; do not poll or sleep for it."
+    } else {
+        "Check on it with the monitor tool."
+    };
+    ToolResult::success(format!(
+        concat!(
+            "The user moved this command to the background; it keeps running.\nTask ID: {}\nCommand: {}\n",
+            "It keeps its timeout ({} ms from when it started, the limit a background command gets) ",
+            "and will not change this session's working directory or environment when it ends.\n{}",
+        ),
+        task_id, command, timeout_ms, follow_up
+    ))
+}
+
+tokio::task_local! {
+    /// Set to `false` when a foreground run is moved to the background
+    /// (Ctrl+B): the run then leaves the session's shell state alone. A
+    /// task-local travels with the run's future into the spawned task.
+    static STATE_WRITE_BACK: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Whether the current run may fold its shell state back (`true` outside a
+/// `STATE_WRITE_BACK` scope, e.g. in tests calling the helpers directly).
+fn state_write_back_allowed() -> bool {
+    STATE_WRITE_BACK
+        .try_with(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(true)
 }
 
 /// One finished PTY run, before its shell state is folded back.
@@ -1610,8 +1781,9 @@ fn finish_pty_run(
         state_lines,
     } = run;
 
-    // Update persistent shell state
-    if let Some((new_cwd, env_delta)) = parse_shell_state_block(&state_lines) {
+    // Update persistent shell state (not for a run moved to the background).
+    let write_back = state_write_back_allowed();
+    if let Some((new_cwd, env_delta)) = parse_shell_state_block(&state_lines).filter(|_| write_back) {
         let mut state = shell_state.lock();
         state.cwd = Some(new_cwd);
         for (k, v) in env_delta {
@@ -1621,7 +1793,7 @@ fn finish_pty_run(
 
     // Fast-path export capture
     let exports = extract_exports_from_command(command);
-    if !exports.is_empty() {
+    if write_back && !exports.is_empty() {
         let mut state = shell_state.lock();
         for (k, v) in exports {
             state.env_vars.insert(k, v);
@@ -2400,6 +2572,200 @@ mod tests {
             claurst_core::tasks::TaskStatus::Cancelled
         );
         assert_process_stopped(pid).await;
+    }
+
+    /// Ctrl+B on a foreground command the main session runs: the tool call
+    /// returns at once ("moved to the background"), the command keeps
+    /// running as a monitor task, and its output is sent back when it ends.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctrl_b_moves_a_foreground_command_to_the_background() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = allow_all_context();
+        ctx.completion_notifier = Some(CompletionNotifier::new(move |msg| {
+            let _ = tx.send(msg);
+        }));
+        let command = "sleep 1.5; echo p2-moved-marker";
+        let label = format!("bash: {command}");
+        let task = tokio::spawn(async move {
+            PtyBashTool.execute(json!({ "command": command }), &ctx).await
+        });
+        let jobs = claurst_core::foreground_jobs::global_foreground_jobs();
+        let mut signalled = Vec::new();
+        for _ in 0..200 {
+            signalled = jobs.background_where(|l| l == label);
+            if !signalled.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(signalled, std::slice::from_ref(&label), "registered as a foreground job");
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("returns without waiting for the command")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("moved this command to the background"), "{}", result.content);
+        let task_id = result
+            .content
+            .lines()
+            .find_map(|l| l.strip_prefix("Task ID: "))
+            .expect("task id")
+            .to_string();
+        assert!(!jobs.labels().contains(&label), "no longer in the foreground");
+        let notice = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("notice within 30s")
+            .expect("notifier called");
+        assert!(notice.contains(&format!("id=\"{task_id}\"")), "{notice}");
+        assert!(notice.contains(" state=\"completed\""), "{notice}");
+        assert!(notice.contains("p2-moved-marker"), "{notice}");
+        let task = global_registry().get(&task_id).unwrap();
+        assert_eq!(task.status, claurst_core::tasks::TaskStatus::Completed);
+    }
+
+    /// A command moved to the background with Ctrl+B and then cancelled
+    /// through the monitor store is killed (the PTY guard fires when the run
+    /// is dropped) and sends no completion notice.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn monitor_cancel_kills_a_command_moved_to_the_background() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = allow_all_context();
+        ctx.completion_notifier = Some(CompletionNotifier::new(move |msg| {
+            let _ = tx.send(msg);
+        }));
+        let marker = "sleep 31338";
+        let label = format!("bash: {marker}");
+        let task = tokio::spawn(async move {
+            PtyBashTool.execute(json!({ "command": marker }), &ctx).await
+        });
+        let jobs = claurst_core::foreground_jobs::global_foreground_jobs();
+        for _ in 0..200 {
+            if !jobs.background_where(|l| l == label).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("moved to the background")
+            .unwrap();
+        let task_id = result
+            .content
+            .lines()
+            .find_map(|l| l.strip_prefix("Task ID: "))
+            .expect("task id")
+            .to_string();
+        // Running in the background now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let running = std::process::Command::new("pgrep").arg("-f").arg(marker).output();
+        if let Ok(out) = &running {
+            assert!(!out.stdout.is_empty(), "the moved command keeps running");
+        }
+        global_registry().cancel(&task_id);
+        let mut gone = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match std::process::Command::new("pgrep").arg("-f").arg(marker).output() {
+                Ok(out) if out.stdout.is_empty() => {
+                    gone = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    gone = true; // no pgrep here: nothing to check
+                    break;
+                }
+            }
+        }
+        assert!(gone, "the cancelled command was killed");
+        assert_eq!(
+            global_registry().get(&task_id).unwrap().status,
+            claurst_core::tasks::TaskStatus::Cancelled
+        );
+        // Either nothing arrives or the notifier was dropped unused.
+        let notice = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        assert!(
+            !matches!(notice, Ok(Some(_))),
+            "no completion notice for a cancelled command: {notice:?}"
+        );
+    }
+
+    /// M4: a command moved to the background does not write its final cwd
+    /// back into the session (later commands keep running where they did),
+    /// and its result says it keeps its timeout.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_moved_command_leaves_the_session_shell_state_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("moved-sub");
+        std::fs::create_dir(&sub).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = allow_all_context();
+        ctx.session_id = "pty-bash-moved-state".to_string();
+        ctx.working_dir = dir.path().to_path_buf();
+        ctx.completion_notifier = Some(CompletionNotifier::new(move |msg| {
+            let _ = tx.send(msg);
+        }));
+        let command = format!("cd {} && sleep 1 && echo p2-moved-state", sub.display());
+        let label = format!("bash: {}", &command[..command.floor_char_boundary(60)]);
+        let run_ctx = ctx.clone();
+        let run_command = command.clone();
+        let task = tokio::spawn(async move {
+            PtyBashTool.execute(json!({ "command": run_command, "timeout": 30000 }), &run_ctx).await
+        });
+        let jobs = claurst_core::foreground_jobs::global_foreground_jobs();
+        for _ in 0..200 {
+            if !jobs.background_where(|l| l == label).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert!(result.content.contains("moved this command to the background"), "{}", result.content);
+        assert!(result.content.contains("It keeps its timeout (30000 ms"), "{}", result.content);
+        assert!(result.content.contains("will not change this session's working directory"));
+        let notice = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.unwrap().unwrap();
+        assert!(notice.contains("p2-moved-state"), "{notice}");
+        let state = crate::session_shell_state("pty-bash-moved-state");
+        assert_ne!(
+            state.lock().cwd.as_deref(),
+            Some(sub.as_path()),
+            "the moved command's `cd` did not leak into the session"
+        );
+        // A normal foreground `cd` still updates it (write-back unchanged).
+        let result = PtyBashTool
+            .execute(json!({ "command": format!("cd {}", sub.display()) }), &ctx)
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        let cwd = state.lock().cwd.clone().expect("cwd recorded");
+        assert_eq!(cwd.canonicalize().unwrap(), sub.canonicalize().unwrap());
+    }
+
+    /// Commands run inside a sub-agent are never foreground jobs (Ctrl+B
+    /// moves the agent, the outermost job).
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn commands_inside_an_agent_are_not_foreground_jobs() {
+        let ctx = allow_all_context();
+        let command = "echo p2-inside-agent";
+        let label = format!("bash: {command}");
+        let jobs = claurst_core::foreground_jobs::global_foreground_jobs();
+        let probe = async {
+            for _ in 0..50 {
+                assert!(!jobs.labels().contains(&label));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let run = claurst_core::agent_registry::scope_agent(
+            "some-agent".to_string(),
+            PtyBashTool.execute(json!({ "command": command }), &ctx),
+        );
+        let (result, ()) = tokio::join!(run, probe);
+        assert!(result.content.contains("p2-inside-agent"), "{}", result.content);
     }
 
     /// #444: a background command started with a notifier reports back with

@@ -95,7 +95,13 @@ impl App {
 
     /// Enter during a turn: deliver `text` to the model at the next step
     /// boundary. Without a command queue it is queued for after the turn.
+    /// While an agent's live view is open the text goes to that agent's own
+    /// queue instead (delivered after its current tool calls).
     pub fn steer(&mut self, text: String) {
+        if self.agent_view.is_some() {
+            self.send_to_agent(text, claurst_query::DeliveryMode::Queued);
+            return;
+        }
         match self.command_queue {
             Some(ref queue) => {
                 let id = queue.push(

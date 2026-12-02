@@ -936,16 +936,31 @@ impl App {
             return false;
         }
 
+        // `/tasks` agent list: Up/Down, Enter (open transcript), x, Esc.
+        if self.handle_agent_tasks_key(key) {
+            return false;
+        }
+
         // Tasks overlay intercepts navigation and Esc
         if self.tasks_overlay.visible {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.tasks_overlay.close(),
                 KeyCode::Up => self.tasks_overlay.select_prev(),
                 KeyCode::Down => self.tasks_overlay.select_next(),
-                KeyCode::Enter => {
-                    if let Some((task_id, new_status)) = self.tasks_overlay.cycle_and_persist_status() {
+                KeyCode::Enter => match self.tasks_overlay.cycle_and_persist_status() {
+                    Ok(Some((task_id, new_status))) => {
                         self.status_message = Some(format!("Task {} → {}", task_id, new_status));
                     }
+                    Ok(None) => {}
+                    // A blocked task cannot be started: say why.
+                    // Shown inside the list: toasts are hidden while it is open.
+                    Err(reason) => {
+                        self.tasks_overlay.message = Some((reason, std::time::Instant::now()));
+                    }
+                },
+                // Ctrl+T closes the list again.
+                KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.tasks_overlay.close()
                 }
                 _ => {}
             }
@@ -1120,6 +1135,19 @@ impl App {
         // Permission dialog mode intercepts most keys
         if self.permission_request.is_some() {
             self.handle_permission_key(key);
+            return false;
+        }
+
+        // Live agent panel: Down from an empty prompt focuses it; while
+        // focused it takes Up/Down/Enter/x/Esc (see agents_panel.rs).
+        if self.handle_agents_panel_key(key) {
+            return false;
+        }
+
+        // Live agent view: Enter / Ctrl+Enter message the agent, Esc
+        // interrupts its turn (never the main session's) or leaves, Left on
+        // an empty prompt leaves (see agent_view.rs).
+        if self.handle_agent_view_key(key) {
             return false;
         }
 
@@ -2051,6 +2079,7 @@ impl App {
                         if let Some(idx) = position.checked_sub(self.rewind_archive_len) {
                             // Truncate conversation to the selected message index.
                             self.messages.truncate(idx);
+                            self.messages_replaced();
                             // Remove system annotations placed after the truncation point.
                             self.system_annotations.retain(|a| a.after_index <= idx);
                         }
@@ -2156,6 +2185,14 @@ impl App {
         match action {
             "cancelTurn" => {
                 self.interrupt_turn();
+                false
+            }
+            "stopAllAgents" => {
+                self.stop_all_agents_chord(std::time::Instant::now());
+                false
+            }
+            "runInBackground" => {
+                self.move_foreground_to_background();
                 false
             }
             "interrupt" => {
@@ -2862,6 +2899,9 @@ impl App {
     /// Otherwise the text goes through the normal `prompt_input.paste()` path
     /// which applies the multi-line summary placeholder for large pastes.
     pub fn handle_paste_data(&mut self, data: String) {
+        // Pasted text goes to the prompt: a focused agent panel lets go so
+        // the next Enter submits it instead of opening an agent.
+        self.agents_panel.blur();
         if self.session_browser.visible
             && self.session_browser.mode == crate::session_browser::SessionBrowserMode::Search
         {
