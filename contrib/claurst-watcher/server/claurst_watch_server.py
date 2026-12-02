@@ -10,19 +10,38 @@ stops), a tail of its recent events, and a tail of its output when its
 stdout is a file. A stop button sends it a signal (TERM, INT or KILL). It
 cannot message a process; that needs the in-process agent panel.
 
-Python standard library only. Listens on 127.0.0.1 only (put it behind the
-claurst web login with a reverse proxy). Pages: / and /agents (the same
-page), /api/processes (JSON), POST /api/stop (JSON {pid, signal}, with the
-page's X-Watcher-Token header).
+Python standard library only. It is meant to sit behind the claurst web
+login (a reverse proxy) and never exposes an unauthenticated control
+surface:
 
-usage: claurst_watch_server.py [--port 30010] [--log PATH] [--host 127.0.0.1]
+- Default: it listens on a Unix socket (mode 0660 by default) that only
+  its owner and group (the proxy) can connect to.
+- TCP (--port, loopback only) needs --auth-file: every request must carry
+  the secret in X-Watcher-Auth (the proxy injects it); compared in constant
+  time. Without it the server refuses to start.
+- The Host header must be a loopback name with the port, or a --proxy-host.
+- Signals go only to processes that are claurst at the moment of the kill
+  (checked through a pidfd), and only to the server's own user unless
+  --allow-other-users is given.
+
+Pages: / and /agents (the same page), /api/processes (JSON), POST /api/stop
+(JSON {pid, signal}, with the page's X-Watcher-Token header).
+
+usage: claurst_watch_server.py [--socket PATH [--socket-mode 0660]]
+                               [--port N --auth-file FILE [--host 127.0.0.1|::1]]
+                               [--proxy-host NAME]... [--log-dir DIR]
+                               [--allow-other-users]
 """
 import argparse
+import glob
 import json
 import os
 import pwd
 import secrets
 import signal
+import socket
+import socketserver
+import stat
 import sys
 import time
 from collections import defaultdict, deque
@@ -32,16 +51,30 @@ EVENT_TAIL = 15        # recent events shown per process
 OUTPUT_TAIL_LINES = 40  # lines of a file-backed stdout shown per process
 LOG_SCAN_BYTES = 4 * 1024 * 1024  # how much of the log end is read per refresh
 SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "KILL": signal.SIGKILL}
+MAX_BODY = 4096  # largest POST body accepted
 
 
-def default_log_path():
-    explicit = os.environ.get("CLAURST_WATCH_LOG")
-    if explicit:
-        return explicit
-    directory = os.environ.get("CLAURST_WATCH_DIR") or os.path.join(
+def default_log_dir():
+    return os.environ.get("CLAURST_WATCH_DIR") or os.path.join(
         os.path.expanduser("~"), ".claurst", "watcher"
     )
-    return os.path.join(directory, "events.jsonl")
+
+
+def default_socket_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return os.path.join(runtime, "claurst-watcher.sock")
+    return os.path.join(default_log_dir(), "watcher.sock")
+
+
+def log_files(log_dir, extra=()):
+    """The hook logs to read: every user's events-<uid>.jsonl (and the
+    rotated .1) in the log directory, plus explicitly named files."""
+    files = sorted(glob.glob(os.path.join(log_dir, "events*.jsonl.1")))
+    files += sorted(glob.glob(os.path.join(log_dir, "events*.jsonl")))
+    for path in extra:
+        files += [path + ".1", path]
+    return files
 
 
 # ---------------------------------------------------------------------------
@@ -115,35 +148,43 @@ def claurst_processes():
             "cwd": readlink("/proc/%d/cwd" % pid),
             "cmd": " ".join(args)[:400],
             "started": started_at(pid, btime, hz),
-            "stdout": readlink("/proc/%d/fd/1" % pid),
+            "stdout": readlink("/proc/%d/fd/1" % pid),  # shown only
         })
     out.sort(key=lambda p: p.get("started") or 0)
     return out
 
 
-def tail_file(path, lines):
-    """The last `lines` lines of a regular file (bounded read)."""
+def tail_stdout(pid, lines):
+    """The last `lines` lines of the process's stdout when it is a regular
+    file. /proc/<pid>/fd/1 is opened itself (the real stdout inode, with the
+    kernel's access check), never the path it resolves to, which another
+    user could swap for a symlink."""
     try:
-        if not os.path.isfile(path):
+        fd = os.open("/proc/%d/fd/1" % pid, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             return None
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            f.seek(max(0, size - 64 * 1024))
-            data = f.read().decode("utf-8", "replace")
+        os.lseek(fd, max(0, st.st_size - 64 * 1024), os.SEEK_SET)
+        data = os.read(fd, 64 * 1024).decode("utf-8", "replace")
         return "\n".join(data.splitlines()[-lines:])
     except OSError:
         return None
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------
 # Watcher log
 # ---------------------------------------------------------------------------
 
-def read_events(path, max_bytes=LOG_SCAN_BYTES):
-    """Events from the end of the log (and its rotated predecessor when the
-    current file is short), oldest first. Bad lines are skipped."""
+def read_events(paths, max_bytes=LOG_SCAN_BYTES):
+    """Events from the end of each log file (rotated ones first), sorted by
+    time. Bad lines are skipped."""
     chunks = []
-    for candidate in (path + ".1", path):
+    for candidate in paths:
         try:
             size = os.path.getsize(candidate)
         except OSError:
@@ -153,7 +194,7 @@ def read_events(path, max_bytes=LOG_SCAN_BYTES):
             data = f.read()
             if size > max_bytes:
                 data = data.split(b"\n", 1)[-1]  # drop the cut first line
-            chunks.append(data)
+            chunks.append(data + b"\n")
     events = []
     for line in b"".join(chunks).decode("utf-8", "replace").splitlines():
         try:
@@ -162,6 +203,7 @@ def read_events(path, max_bytes=LOG_SCAN_BYTES):
             continue
         if isinstance(event, dict):
             events.append(event)
+    events.sort(key=lambda e: e.get("ts") if isinstance(e.get("ts"), (int, float)) else 0)
     return events
 
 
@@ -217,14 +259,14 @@ def describe(e):
     return event or "?"
 
 
-def snapshot(log_path):
+def snapshot(log_dir, extra_logs=()):
     now = time.time()
-    per_pid = summarize(read_events(log_path))
+    per_pid = summarize(read_events(log_files(log_dir, extra_logs)))
     rows = []
     for p in claurst_processes():
         info = per_pid.get(p["pid"], {})
         last = info.get("last")
-        output = tail_file(p["stdout"], OUTPUT_TAIL_LINES) if p.get("stdout") else None
+        output = tail_stdout(p["pid"], OUTPUT_TAIL_LINES)
         rows.append(dict(
             p,
             age=round(now - p["started"]) if p.get("started") else None,
@@ -235,26 +277,57 @@ def snapshot(log_path):
             events=list(info.get("events", [])),
             output=output,
         ))
-    return {"now": now, "log": log_path, "processes": rows}
+    return {"now": now, "log": log_dir, "processes": rows}
 
 
-def stop_process(pid, sig_name):
-    """Send a signal to a claurst process (never to anything else)."""
+def is_claurst_process(pid):
+    """`True` when pid runs a claurst program now: its executable or its
+    argv[0] is named claurst*."""
+    exe = readlink("/proc/%d/exe" % pid)
+    if exe and os.path.basename(exe.replace(" (deleted)", "")).startswith("claurst"):
+        return True
+    return is_claurst(cmdline(pid))
+
+
+def stop_process(pid, sig_name, allow_other_users=False):
+    """Send a signal to a claurst process (never to anything else). The
+    process is pinned with a pidfd first, so the checks (still claurst,
+    owner) and the signal refer to the same process even if the pid is
+    reused meanwhile."""
     sig = SIGNALS.get(str(sig_name).upper())
     if sig is None:
         return 400, "unknown signal %r (use TERM, INT or KILL)" % sig_name
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
         return 400, "bad pid"
-    if not is_claurst(cmdline(pid)):
-        return 404, "pid %d is not a running claurst process" % pid
+    pidfd = None
+    if hasattr(os, "pidfd_open"):
+        try:
+            pidfd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return 404, "pid %d has exited" % pid
+        except OSError:
+            pidfd = None
     try:
-        os.kill(pid, sig)
-    except PermissionError:
-        return 403, "not allowed to signal pid %d (another user's process?)" % pid
-    except ProcessLookupError:
-        return 404, "pid %d has exited" % pid
+        if not is_claurst_process(pid):
+            return 404, "pid %d is not a running claurst process" % pid
+        try:
+            uid = os.stat("/proc/%d" % pid).st_uid
+        except OSError:
+            return 404, "pid %d has exited" % pid
+        if uid != os.getuid() and not allow_other_users:
+            return 403, "pid %d belongs to another user (start the server with --allow-other-users to allow that)" % pid
+        try:
+            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                signal.pidfd_send_signal(pidfd, sig)
+            else:
+                os.kill(pid, sig)
+        except PermissionError:
+            return 403, "not allowed to signal pid %d" % pid
+        except ProcessLookupError:
+            return 404, "pid %d has exited" % pid
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
     return 200, "sent SIG%s to pid %d" % (str(sig_name).upper(), pid)
 
 
@@ -318,12 +391,36 @@ refresh(); setInterval(refresh, 3000);
 """
 
 
-def make_handler(log_path, token):
+def make_handler(log_dir, token, auth_secret=None, allowed_hosts=(), allow_other_users=False,
+                 extra_logs=()):
+    """The request handler. `token` guards POST against cross-site requests
+    (the page carries it); `auth_secret`, when set, must be in every
+    request's X-Watcher-Auth header (injected by the proxy); the Host
+    header must be one of `allowed_hosts`."""
+    allowed = {h.lower() for h in allowed_hosts}
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "claurst-watcher/1.0"
 
         def log_message(self, fmt, *args):  # quiet access log
             pass
+
+        def address_string(self):  # Unix sockets have no client address
+            return "local"
+
+        def _authorized(self):
+            """Host and auth checks for every request; answers itself when
+            refused."""
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed:
+                self._json(403, {"message": "host not allowed"})
+                return False
+            if auth_secret is not None and not secrets.compare_digest(
+                self.headers.get("X-Watcher-Auth", "").encode(), auth_secret.encode()
+            ):
+                self._json(401, {"message": "missing or wrong X-Watcher-Auth"})
+                return False
+            return True
 
         def _send(self, code, body, ctype):
             data = body.encode("utf-8") if isinstance(body, str) else body
@@ -339,44 +436,128 @@ def make_handler(log_path, token):
             self._send(code, json.dumps(obj), "application/json")
 
         def do_GET(self):
+            if not self._authorized():
+                return
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
             if path in ("/", "/agents"):
+                # The stop token goes only to authorized requests.
                 self._send(200, PAGE.replace("__TOKEN__", token), "text/html; charset=utf-8")
             elif path.endswith("/api/processes"):
-                self._json(200, snapshot(log_path))
+                self._json(200, snapshot(log_dir, extra_logs))
             else:
                 self._send(404, "not found", "text/plain")
 
         def do_POST(self):
+            if not self._authorized():
+                return
             path = self.path.split("?", 1)[0]
             if not path.endswith("/api/stop"):
                 return self._send(404, "not found", "text/plain")
             # The page's token: a cross-site form cannot send this header.
-            if not secrets.compare_digest(self.headers.get("X-Watcher-Token", ""), token):
+            if not secrets.compare_digest(self.headers.get("X-Watcher-Token", "").encode(), token.encode()):
                 return self._json(403, {"message": "missing or wrong X-Watcher-Token"})
             try:
-                length = min(int(self.headers.get("Content-Length") or 0), 4096)
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._json(400, {"message": "bad Content-Length"})
+            if length < 0:
+                return self._json(400, {"message": "bad Content-Length"})
+            if length > MAX_BODY:
+                return self._json(413, {"message": "body too large"})
+            try:
                 body = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 return self._json(400, {"message": "bad JSON"})
-            code, message = stop_process(body.get("pid"), body.get("signal", "TERM"))
+            if not isinstance(body, dict):
+                return self._json(400, {"message": "the body must be a JSON object"})
+            code, message = stop_process(body.get("pid"), body.get("signal", "TERM"), allow_other_users)
             self._json(code, {"message": message})
 
     return Handler
 
 
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class IPv6HTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def read_secret(path):
+    """The auth secret from a file only its owner can read."""
+    st = os.stat(path)
+    if st.st_mode & 0o077:
+        raise SystemExit("refusing %s: the auth file must not be readable by group or others (chmod 600)" % path)
+    with open(path, encoding="utf-8") as f:
+        secret = f.read().strip()
+    if len(secret) < 16:
+        raise SystemExit("refusing %s: the secret must be at least 16 characters" % path)
+    return secret
+
+
+def build_server(args, token):
+    """The listening server for the parsed `args` (see main)."""
+    secret = read_secret(args.auth_file) if args.auth_file else None
+    proxy_hosts = [h.lower() for h in args.proxy_host]
+    extra_logs = [args.log] if args.log else []
+    if args.port is not None:
+        if args.host == "localhost":
+            args.host = "127.0.0.1"
+        if args.host not in ("127.0.0.1", "::1"):
+            raise SystemExit("refusing to listen on %s: TCP binds to loopback only" % args.host)
+        if secret is None:
+            raise SystemExit("refusing TCP without --auth-file: the port would be an unauthenticated control surface")
+        cls = IPv6HTTPServer if args.host == "::1" else ThreadingHTTPServer
+        server = cls((args.host, args.port), None)
+        port = server.server_address[1]
+        hosts = ["127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port] + proxy_hosts
+        server.RequestHandlerClass = make_handler(
+            args.log_dir, token, secret, hosts, args.allow_other_users, extra_logs)
+        return server, "http://%s:%d/" % ("[::1]" if args.host == "::1" else args.host, port)
+    path = args.socket
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if os.path.exists(path):
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            raise SystemExit("refusing to replace %s: not a socket" % path)
+        os.unlink(path)
+    old_umask = os.umask(0o177)  # no window where the socket is open to others
+    try:
+        server = UnixHTTPServer(path, make_handler(
+            args.log_dir, token, secret, ["claurst-watcher", "localhost"] + proxy_hosts,
+            args.allow_other_users, extra_logs))
+    finally:
+        os.umask(old_umask)
+    os.chmod(path, int(args.socket_mode, 8))
+    return server, "unix:%s (mode %s)" % (path, args.socket_mode)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
-    ap.add_argument("--port", type=int, default=30010)
-    ap.add_argument("--log", default=default_log_path(), help="watcher log (default: %(default)s)")
+    ap.add_argument("--socket", default=default_socket_path(),
+                    help="Unix socket to listen on (default: %(default)s)")
+    ap.add_argument("--socket-mode", default="0660", help="socket permissions (default 0660)")
+    ap.add_argument("--port", type=int, default=None,
+                    help="listen on TCP instead (loopback only; needs --auth-file)")
+    ap.add_argument("--host", default="127.0.0.1", help="TCP bind address: 127.0.0.1 or ::1")
+    ap.add_argument("--auth-file", default=None,
+                    help="file (mode 600) with the secret the proxy sends in X-Watcher-Auth")
+    ap.add_argument("--proxy-host", action="append", default=[],
+                    help="Host header value the proxy sends (repeatable)")
+    ap.add_argument("--log-dir", default=default_log_dir(),
+                    help="directory of the hook logs events-<uid>.jsonl (default: %(default)s)")
+    ap.add_argument("--log", default=None, help="an extra log file to read")
+    ap.add_argument("--allow-other-users", action="store_true",
+                    help="allow signalling claurst processes of other users")
     args = ap.parse_args(argv)
-    if args.host not in ("127.0.0.1", "::1", "localhost"):
-        print("refusing to listen on %s: the watcher binds to loopback only" % args.host, file=sys.stderr)
+    try:
+        if int(args.socket_mode, 8) & 0o007:
+            raise SystemExit("refusing socket mode %s: no access for others" % args.socket_mode)
+        server, where = build_server(args, secrets.token_urlsafe(24))
+    except SystemExit as e:
+        print(e, file=sys.stderr)
         return 2
-    token = secrets.token_urlsafe(24)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.log, token))
-    print("claurst watcher on http://%s:%d/ (log %s)" % (args.host, args.port, args.log), flush=True)
+    print("claurst watcher on %s (logs %s)" % (where, args.log_dir), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

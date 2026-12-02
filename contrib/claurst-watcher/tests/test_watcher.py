@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Tests for the claurst watcher (hook writer and web server). Linux only
-(they use /proc). Run: python3 -m unittest discover -s contrib/claurst-watcher/tests
+(they use /proc). Run: python3 -B -m unittest discover -s contrib/claurst-watcher/tests
 """
+import argparse
 import json
 import os
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,10 +23,12 @@ HOOK = os.path.join(ROOT, "plugin", "bin", "watch_hook.py")
 sys.path.insert(0, os.path.join(ROOT, "server"))
 import claurst_watch_server as server  # noqa: E402
 
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("CLAURST_WATCH")}
 
-def run_hook(payload, log, wrapper=None):
-    env = dict(os.environ, CLAURST_WATCH_LOG=log)
-    data = json.dumps(payload).encode()
+
+def run_hook(payload, env_extra, wrapper=None, raw=None):
+    env = dict(CLEAN_ENV, **env_extra)
+    data = raw if raw is not None else json.dumps(payload).encode()
     cmd = [sys.executable, HOOK] if wrapper is None else wrapper
     return subprocess.run(cmd, input=data, env=env, capture_output=True, timeout=20)
 
@@ -33,22 +38,27 @@ def lines(log):
         return [json.loads(line) for line in f if line.strip()]
 
 
+def mode(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
 class HookTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.log = os.path.join(self.dir, "sub", "events.jsonl")
+        self.env = {"CLAURST_WATCH_LOG": self.log}
 
     def test_appends_one_line_per_event_and_never_writes_stdout(self):
         pre = {"session_id": "s1", "cwd": "/w", "hook_event_name": "PreToolUse",
                "tool_name": "Bash", "tool_input": {"command": "ls   -la\n"}}
-        result = run_hook(pre, self.log)
+        result = run_hook(pre, self.env)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"", "stdout would be read as hook output")
         post = dict(pre, hook_event_name="PostToolUse",
                     tool_response={"content": "x" * 1000, "is_error": True})
-        run_hook(post, self.log)
+        run_hook(post, self.env)
         run_hook({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop",
-                  "stop_hook_active": False, "last_assistant_message": "all done"}, self.log)
+                  "stop_hook_active": False, "last_assistant_message": "all done"}, self.env)
         events = lines(self.log)
         self.assertEqual([e["event"] for e in events], ["PreToolUse", "PostToolUse", "Stop"])
         first = events[0]
@@ -66,7 +76,7 @@ class HookTests(unittest.TestCase):
         inner = 'echo $$ > %s; %s %s; true' % (pidfile, sys.executable, HOOK)
         wrapper = ["bash", "-c", 'exec -a claurst-fake bash -c "$0"', inner]
         result = run_hook({"session_id": "s2", "hook_event_name": "SessionStart",
-                           "source": "startup"}, self.log, wrapper)
+                           "source": "startup"}, self.env, wrapper)
         self.assertEqual(result.returncode, 0, result.stderr)
         with open(pidfile) as f:
             fake = int(f.read())
@@ -75,18 +85,65 @@ class HookTests(unittest.TestCase):
         self.assertEqual(event["source"], "startup")
 
     def test_bad_input_or_an_unwritable_log_never_fails_the_hook(self):
-        env = dict(os.environ, CLAURST_WATCH_LOG="/proc/no/such/dir/events.jsonl")
-        result = subprocess.run([sys.executable, HOOK], input=b"not json", env=env,
-                                capture_output=True, timeout=20)
+        result = run_hook(None, {"CLAURST_WATCH_LOG": "/proc/no/such/dir/events.jsonl"}, raw=b"not json")
         self.assertEqual((result.returncode, result.stdout), (0, b""))
 
-    def test_the_log_rotates(self):
+    def test_private_log_permissions_by_default(self):
+        """No CLAURST_WATCH_* set: ~/.claurst/watcher (0700) /
+        events-<uid>.jsonl (0600)."""
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        result = run_hook({"hook_event_name": "Stop"}, {"HOME": home})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directory = os.path.join(home, ".claurst", "watcher")
+        log = os.path.join(directory, "events-%d.jsonl" % os.getuid())
+        self.assertEqual(mode(directory), 0o700)
+        self.assertEqual(mode(log), 0o600)
+        self.assertEqual([e["event"] for e in lines(log)], ["Stop"])
+        # An existing file that was too open is fchmod'ed back.
+        os.chmod(log, 0o644)
+        os.chmod(directory, 0o755)
+        run_hook({"hook_event_name": "Stop"}, {"HOME": home})
+        self.assertEqual((mode(directory), mode(log)), (0o700, 0o600))
+
+    def test_symlinks_and_fifos_are_not_followed_and_never_block(self):
+        target = os.path.join(self.dir, "victim")
+        with open(target, "w") as f:
+            f.write("keep\n")
+        link = os.path.join(self.dir, "events.jsonl")
+        os.symlink(target, link)
+        result = run_hook({"hook_event_name": "Stop"}, {"CLAURST_WATCH_LOG": link})
+        self.assertEqual(result.returncode, 0)
+        with open(target) as f:
+            self.assertEqual(f.read(), "keep\n", "the symlink target was not written")
+        fifo = os.path.join(self.dir, "fifo.jsonl")
+        os.mkfifo(fifo)
+        started = time.time()
+        result = run_hook({"hook_event_name": "Stop"}, {"CLAURST_WATCH_LOG": fifo})
+        self.assertEqual(result.returncode, 0)
+        self.assertLess(time.time() - started, 5, "a FIFO with no reader does not block the hook")
+
+    def test_shared_mode_uses_per_user_group_readable_files(self):
+        shared = os.path.join(self.dir, "shared")
+        os.makedirs(shared)
+        os.chmod(shared, 0o770)
+        result = run_hook({"hook_event_name": "Stop"},
+                          {"CLAURST_WATCH_DIR": shared, "CLAURST_WATCH_SHARED": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = os.path.join(shared, "events-%d.jsonl" % os.getuid())
+        self.assertEqual(mode(log), 0o640)
+        self.assertEqual(mode(shared), 0o770, "a shared directory is left as it is")
+
+    def test_the_log_rotates_with_the_same_mode(self):
         os.makedirs(os.path.dirname(self.log))
         with open(self.log, "w") as f:
             f.write("x" * 200 + "\n")
-        env = dict(os.environ, CLAURST_WATCH_LOG=self.log, CLAURST_WATCH_MAX_BYTES="100")
-        subprocess.run([sys.executable, HOOK], input=b'{"hook_event_name":"Stop"}', env=env, timeout=20)
+        os.chmod(self.log, 0o644)
+        env = dict(self.env, CLAURST_WATCH_MAX_BYTES="100")
+        run_hook({"hook_event_name": "Stop"}, env)
         self.assertTrue(os.path.exists(self.log + ".1"))
+        self.assertEqual(mode(self.log + ".1"), 0o600)
+        self.assertEqual(mode(self.log), 0o600)
         self.assertEqual([e["event"] for e in lines(self.log)], ["Stop"])
 
 
@@ -110,29 +167,62 @@ class SummaryTests(unittest.TestCase):
         self.assertIn(8, summary)
         self.assertIn("plugin", server.describe(None))
 
+    def test_every_users_log_is_read_in_time_order(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "events-1000.jsonl"), "w") as f:
+            f.write(json.dumps({"ts": 3.0, "event": "Stop", "pid": 1}) + "\n")
+        with open(os.path.join(d, "events-1001.jsonl"), "w") as f:
+            f.write(json.dumps({"ts": 1.0, "event": "SessionStart", "pid": 2}) + "\n")
+        with open(os.path.join(d, "events-1000.jsonl.1"), "w") as f:
+            f.write(json.dumps({"ts": 2.0, "event": "PreToolUse", "pid": 1}))  # no final newline
+        events = server.read_events(server.log_files(d))
+        self.assertEqual([e["ts"] for e in events], [1.0, 2.0, 3.0])
+
+
+def raw_request(connect, request):
+    """Send raw HTTP bytes; return (status, body)."""
+    sock = connect()
+    try:
+        sock.sendall(request)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        sock.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    return int(head.split()[1]), body
+
 
 class ServerTests(unittest.TestCase):
+    SECRET = "a-proxy-only-secret-0123456789"
+
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.log = os.path.join(self.dir, "events.jsonl")
         self.out = os.path.join(self.dir, "out.txt")
+        self.out_file = open(self.out, "w")
         # A stand-in claurst process (argv[0] "claurst-test") whose stdout
         # is a file, like a harness's `claurst -p ... > out.txt`.
         self.proc = subprocess.Popen(
             ["bash", "-c", 'exec -a claurst-test bash -c "echo started-output; sleep 60 & wait"'],
-            stdout=open(self.out, "w"), start_new_session=True)
+            stdout=self.out_file, start_new_session=True)
         for _ in range(100):
-            if os.path.exists("/proc/%d/cmdline" % self.proc.pid) and server.is_claurst(server.cmdline(self.proc.pid)):
+            if server.is_claurst_process(self.proc.pid):
                 break
             time.sleep(0.05)
-        with open(self.log, "w") as f:
+        log = os.path.join(self.dir, "events-%d.jsonl" % os.getuid())
+        with open(log, "w") as f:
             f.write(json.dumps({"ts": time.time(), "time": "now", "event": "PreToolUse",
                                 "pid": self.proc.pid, "session_id": "sess-1",
                                 "tool": "Bash", "input": "cargo test"}) + "\n")
             f.write("garbage line\n")
         self.token = "test-token"
-        self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.log, self.token))
+        self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), None)
         self.port = self.httpd.server_address[1]
+        self.httpd.RequestHandlerClass = server.make_handler(
+            self.dir, self.token, self.SECRET, ["127.0.0.1:%d" % self.port, "watch.example"])
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def tearDown(self):
@@ -143,14 +233,28 @@ class ServerTests(unittest.TestCase):
         except ProcessLookupError:
             pass
         self.proc.wait(timeout=10)
+        self.out_file.close()
 
     def url(self, path):
         return "http://127.0.0.1:%d%s" % (self.port, path)
 
-    def post(self, body, token):
-        req = urllib.request.Request(self.url("/api/stop"), data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json", "X-Watcher-Token": token},
-                                     method="POST")
+    def get(self, path, auth=True, host=None):
+        headers = {"X-Watcher-Auth": self.SECRET} if auth else {}
+        if host:
+            headers["Host"] = host
+        req = urllib.request.Request(self.url(path), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def post(self, body, token, auth=True, raw_body=None):
+        headers = {"Content-Type": "application/json", "X-Watcher-Token": token}
+        if auth:
+            headers["X-Watcher-Auth"] = self.SECRET
+        data = raw_body if raw_body is not None else json.dumps(body).encode()
+        req = urllib.request.Request(self.url("/api/stop"), data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, json.loads(r.read())
@@ -158,13 +262,13 @@ class ServerTests(unittest.TestCase):
             return e.code, json.loads(e.read())
 
     def test_lists_live_claurst_processes_with_activity_and_output(self):
-        with urllib.request.urlopen(self.url("/agents"), timeout=10) as r:
-            page = r.read().decode()
-        self.assertIn("claurst agents", page)
-        self.assertIn(self.token, page, "the page carries the stop token")
+        status, page = self.get("/agents")
+        self.assertEqual(status, 200)
+        self.assertIn(b"claurst agents", page)
+        self.assertIn(self.token.encode(), page, "the page carries the stop token")
         time.sleep(0.2)
-        with urllib.request.urlopen(self.url("/api/processes"), timeout=10) as r:
-            data = json.loads(r.read())
+        status, body = self.get("/api/processes")
+        data = json.loads(body)
         mine = [p for p in data["processes"] if p["pid"] == self.proc.pid]
         self.assertEqual(len(mine), 1, data)
         row = mine[0]
@@ -173,7 +277,40 @@ class ServerTests(unittest.TestCase):
         self.assertIn("started-output", row["output"] or "")
         self.assertTrue(row["cmd"].startswith("claurst-test"))
 
-    def test_stop_needs_the_token_and_only_signals_claurst(self):
+    def test_every_request_needs_the_proxy_secret_and_an_allowed_host(self):
+        for path in ("/agents", "/api/processes"):
+            status, body = self.get(path, auth=False)
+            self.assertEqual(status, 401, path)
+            self.assertNotIn(self.token.encode(), body, "no token without auth")
+        status, _ = self.post({"pid": self.proc.pid, "signal": "TERM"}, self.token, auth=False)
+        self.assertEqual(status, 401)
+        self.assertIsNone(self.proc.poll())
+        # DNS rebinding: a foreign Host is refused, GET and POST alike.
+        self.assertEqual(self.get("/agents", host="evil.example:%d" % self.port)[0], 403)
+        self.assertEqual(self.get("/agents", host="watch.example")[0], 200, "a configured proxy host")
+        status, _ = raw_request(
+            lambda: socket.create_connection(("127.0.0.1", self.port)),
+            b"POST /api/stop HTTP/1.1\r\nHost: evil.example\r\nX-Watcher-Auth: "
+            + self.SECRET.encode() + b"\r\nX-Watcher-Token: test-token\r\nContent-Length: 2\r\n"
+            b"Connection: close\r\n\r\n{}")
+        self.assertEqual(status, 403)
+
+    def test_bad_bodies_are_refused(self):
+        host = ("127.0.0.1:%d" % self.port).encode()
+        for length, expect in ((b"-5", 400), (b"999999", 413), (b"abc", 400)):
+            status, _ = raw_request(
+                lambda: socket.create_connection(("127.0.0.1", self.port)),
+                b"POST /api/stop HTTP/1.1\r\nHost: " + host + b"\r\nX-Watcher-Auth: " + self.SECRET.encode()
+                + b"\r\nX-Watcher-Token: test-token\r\nContent-Length: " + length
+                + b"\r\nConnection: close\r\n\r\n")
+            self.assertEqual(status, expect, length)
+        for body in (b"[1, 2]", b"\"x\"", b"not json"):
+            status, reply = self.post(None, self.token, raw_body=body)
+            self.assertEqual(status, 400, (body, reply))
+        status, _ = self.post({"pid": "12", "signal": "TERM"}, self.token)
+        self.assertEqual(status, 400, "the pid must be a number")
+
+    def test_stop_needs_the_token_and_only_signals_own_claurst_processes(self):
         status, body = self.post({"pid": self.proc.pid, "signal": "TERM"}, "wrong")
         self.assertEqual(status, 403)
         self.assertIsNone(self.proc.poll(), "not signalled without the token")
@@ -181,12 +318,74 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 404, body)
         status, body = self.post({"pid": self.proc.pid, "signal": "HUP"}, self.token)
         self.assertEqual(status, 400, body)
+        # Another user's process is refused unless allowed.
+        real = server.os.getuid
+        server.os.getuid = lambda: real() + 1
+        try:
+            code, message = server.stop_process(self.proc.pid, "TERM")
+            self.assertEqual(code, 403, message)
+        finally:
+            server.os.getuid = real
+        self.assertIsNone(self.proc.poll())
         status, body = self.post({"pid": self.proc.pid, "signal": "TERM"}, self.token)
         self.assertEqual(status, 200, body)
         self.assertEqual(self.proc.wait(timeout=10), -signal.SIGTERM)
 
-    def test_refuses_non_loopback_addresses(self):
-        self.assertEqual(server.main(["--host", "0.0.0.0", "--port", "0"]), 2)
+
+class ListenTests(unittest.TestCase):
+    def args(self, **kw):
+        d = tempfile.mkdtemp()
+        base = dict(socket=os.path.join(d, "w.sock"), socket_mode="0660", port=None,
+                    host="127.0.0.1", auth_file=None, proxy_host=[], log_dir=d, log=None,
+                    allow_other_users=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def secret_file(self, perm=0o600):
+        path = os.path.join(tempfile.mkdtemp(), "secret")
+        with open(path, "w") as f:
+            f.write("s" * 32)
+        os.chmod(path, perm)
+        return path
+
+    def test_unix_socket_by_default_with_restricted_mode(self):
+        args = self.args()
+        httpd, where = server.build_server(args, "tok")
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertEqual(mode(args.socket), 0o660)
+            self.assertTrue(where.startswith("unix:"))
+
+            def connect():
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(args.socket)
+                return s
+            status, body = raw_request(connect, b"GET /api/processes HTTP/1.1\r\nHost: claurst-watcher\r\nConnection: close\r\n\r\n")
+            self.assertEqual(status, 200, body)
+            self.assertIn(b"processes", body)
+            status, _ = raw_request(connect, b"GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+            self.assertEqual(status, 403)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_tcp_needs_a_private_auth_file_and_loopback(self):
+        self.assertEqual(server.main(["--port", "0", "--socket", "/nonexistent/x.sock"]), 2)
+        with self.assertRaises(SystemExit):
+            server.build_server(self.args(port=0, auth_file=self.secret_file(0o644)), "tok")
+        with self.assertRaises(SystemExit):
+            server.build_server(self.args(port=0, host="0.0.0.0", auth_file=self.secret_file()), "tok")
+        httpd, where = server.build_server(self.args(port=0, auth_file=self.secret_file()), "tok")
+        httpd.server_close()
+        self.assertTrue(where.startswith("http://127.0.0.1:"))
+
+    def test_ipv6_loopback(self):
+        try:
+            httpd, where = server.build_server(self.args(port=0, host="::1", auth_file=self.secret_file()), "tok")
+        except OSError as e:
+            self.skipTest("no IPv6 loopback here: %s" % e)
+        httpd.server_close()
+        self.assertTrue(where.startswith("http://[::1]:"))
 
 
 if __name__ == "__main__":

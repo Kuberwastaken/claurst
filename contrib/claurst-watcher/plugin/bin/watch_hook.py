@@ -9,17 +9,35 @@ always exits 0, and gives up silently on any error, so a broken log can
 never get in the way of a session. Works with stock claurst (only standard
 hook fields are used).
 
-Log location: $CLAURST_WATCH_LOG, else $CLAURST_WATCH_DIR/events.jsonl, else
-~/.claurst/watcher/events.jsonl. The log is rotated to events.jsonl.1 when it
-passes $CLAURST_WATCH_MAX_BYTES (default 20 MB).
+Log location: $CLAURST_WATCH_LOG, else $CLAURST_WATCH_DIR/events-<uid>.jsonl,
+else ~/.claurst/watcher/events-<uid>.jsonl: one file per user, so users never
+write to each other's files. It is rotated to <file>.1 when it passes
+$CLAURST_WATCH_MAX_BYTES (default 20 MB); only one's own file is rotated.
+
+Permissions: private by default (directory 0700, files 0600, existing files
+are fchmod'ed back to 0600, the rotated file too). With CLAURST_WATCH_SHARED=1
+(a shared directory, see the README) files are 0640, so the watcher's group
+can read them, and the directory is left as it is. Files are opened with
+O_NOFOLLOW and O_NONBLOCK, and anything but a regular file the user owns is
+skipped, so a planted symlink or FIFO can neither redirect nor block the
+hook.
 """
 import json
 import os
+import stat
 import sys
 import time
 
 PREVIEW = 300  # characters kept of tool inputs, results and messages
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+
+
+def shared_mode():
+    return os.environ.get("CLAURST_WATCH_SHARED", "") not in ("", "0", "false")
+
+
+def file_mode():
+    return 0o640 if shared_mode() else 0o600
 
 
 def log_path():
@@ -29,7 +47,7 @@ def log_path():
     directory = os.environ.get("CLAURST_WATCH_DIR") or os.path.join(
         os.path.expanduser("~"), ".claurst", "watcher"
     )
-    return os.path.join(directory, "events.jsonl")
+    return os.path.join(directory, "events-%d.jsonl" % os.getuid())
 
 
 def preview(value, limit=PREVIEW):
@@ -108,21 +126,59 @@ def event_record(payload, now, pid):
     return record
 
 
+OPEN_FLAGS = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+              | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+
+
+def ensure_dir(directory):
+    """Create the log directory; a private one (not shared mode) is kept at
+    0700 when it is ours."""
+    if shared_mode():
+        os.makedirs(directory, exist_ok=True)
+        return
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    st = os.stat(directory)
+    if st.st_uid == os.getuid() and (st.st_mode & 0o777) != 0o700:
+        os.chmod(directory, 0o700)
+
+
+def open_log(path, mode):
+    """Open the log for appending: a regular file this user owns, with the
+    right mode. None when it is anything else (symlink, FIFO, another
+    user's file)."""
+    fd = os.open(path, OPEN_FLAGS, mode)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        os.close(fd)
+        return None, None
+    if (st.st_mode & 0o777) != mode:
+        os.fchmod(fd, mode)
+    return fd, st
+
+
 def append(path, record, max_bytes):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    mode = file_mode()
+    ensure_dir(os.path.dirname(path) or ".")
+    fd, st = open_log(path, mode)
+    if fd is None:
+        return
     try:
-        if os.path.getsize(path) > max_bytes:
+        if st.st_size > max_bytes:
+            # Rotate our own file: the open fd keeps pointing at it under its
+            # new name (fchmod'ed to the same mode); a fresh file follows.
             os.replace(path, path + ".1")
-    except OSError:
-        pass
-    line = json.dumps(record, ensure_ascii=False) + "\n"
-    # One write call on an O_APPEND file: lines from concurrent sessions
-    # never interleave.
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
-    try:
+            os.fchmod(fd, mode)
+            os.close(fd)
+            fd, st = open_log(path, mode)
+            if fd is None:
+                return
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        # One write call on an O_APPEND file: lines from concurrent sessions
+        # never interleave.
         os.write(fd, line.encode("utf-8"))
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def main():
