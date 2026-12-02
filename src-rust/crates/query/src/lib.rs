@@ -3458,6 +3458,9 @@ mod tests {
     #[path = "minimax_tests.rs"]
     mod minimax_tests;
 
+    #[path = "agent_run_tests.rs"]
+    mod agent_run_tests;
+
     #[tokio::test]
     async fn durable_queue_is_journaled_and_acknowledged_before_model_turn() {
         let dir = tempfile::tempdir().unwrap();
