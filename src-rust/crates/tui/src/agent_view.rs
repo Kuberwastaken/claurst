@@ -1140,6 +1140,74 @@ mod tests {
             "{:?}",
             lines[panel.y as usize]
         );
+        // While its tool runs the row shows both the tool and the queue.
+        r.set_activity("w1", claurst_core::agent_registry::AgentActivity::Tool("Bash".into()));
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let lines = buffer_lines(terminal.backend().buffer());
+        assert!(
+            lines[panel.y as usize].contains("◐ waiter  Bash · input queued"),
+            "{:?}",
+            lines[panel.y as usize]
+        );
+    }
+
+    /// Re-review note: the body cache keyed on the NUMBER of expanded
+    /// thinking blocks, so collapsing one and expanding another between two
+    /// frames showed a stale body. It keys on the set now.
+    #[test]
+    fn swapping_expanded_thinking_blocks_rebuilds_the_view() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "t1", "thinker", AgentKind::Background);
+        let first = "Plan A\nFIRST BODY line";
+        let second = "Plan B\nSECOND BODY line";
+        let reply = Message::assistant_blocks(vec![
+            ContentBlock::Thinking { thinking: first.into(), signature: String::new() },
+            ContentBlock::Text { text: "middle".into() },
+            ContentBlock::Thinking { thinking: second.into(), signature: String::new() },
+            ContentBlock::Text { text: "done".into() },
+        ]);
+        feed(session.transcript(), vec![QueryEvent::MessageCommitted(reply)]);
+        open_first_row(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        app.thinking_expanded.insert(thinking_hash(first));
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("FIRST BODY") && !screen.contains("SECOND BODY"), "{screen}");
+        // Same count, other block: the body must follow.
+        app.thinking_expanded.clear();
+        app.thinking_expanded.insert(thinking_hash(second));
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("SECOND BODY") && !screen.contains("FIRST BODY"), "{screen}");
+    }
+
+    /// Re-review note: "N earlier steps not kept" was drawn above the
+    /// turn's prompt; the dropped steps came after it.
+    #[test]
+    fn the_dropped_steps_marker_follows_the_prompt() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "s1", "stepper", AgentKind::Background);
+        session.transcript().lock().dropped_steps = 7;
+        feed(
+            session.transcript(),
+            vec![QueryEvent::MessageCommitted(Message::assistant("kept step reply"))],
+        );
+        open_first_row(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| crate::render::render_app(f, &app)).unwrap();
+        let lines = buffer_lines(terminal.backend().buffer());
+        let row = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not on screen: {lines:#?}"))
+        };
+        let prompt = row("find the bug in parser.rs");
+        let marker = row("7 earlier steps not kept");
+        let kept = row("kept step reply");
+        assert!(prompt < marker && marker < kept, "prompt {prompt}, marker {marker}, kept step {kept}");
     }
 
     #[test]

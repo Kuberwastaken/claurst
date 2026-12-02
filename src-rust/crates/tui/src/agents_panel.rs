@@ -414,8 +414,14 @@ fn status_glyph(status: &AgentStatus) -> (&'static str, Color) {
 fn activity_text(entry: &AgentEntry) -> String {
     match &entry.status {
         AgentStatus::Running => entry.activity.to_string(),
-        // Waiting: running, with input typed to it not delivered yet.
-        AgentStatus::Waiting => "waiting: input queued".to_string(),
+        // Waiting: running, with input typed to it not delivered yet. What
+        // it is doing meanwhile (its tool, thinking) stays visible.
+        AgentStatus::Waiting => match &entry.activity {
+            AgentActivity::Starting
+            | AgentActivity::WaitingForInput
+            | AgentActivity::Finished => "waiting: input queued".to_string(),
+            live => format!("{live} \u{00b7} input queued"),
+        },
         // Only the (bounded) first line of a possibly huge error is used.
         AgentStatus::Failed(reason) if !reason.is_empty() => {
             format!("failed: {}", one_line(reason))

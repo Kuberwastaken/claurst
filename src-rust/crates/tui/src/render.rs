@@ -471,7 +471,19 @@ struct MessageLinesCacheKey {
     messages_len: usize,
     annotations_ptr: usize,
     annotations_len: usize,
-    thinking_expanded_len: usize,
+    thinking_expanded: u64,
+}
+
+/// Cache-key part for the set of expanded thinking blocks: a hash of the
+/// set's contents (order-independent), not its size, so collapsing one
+/// block and expanding another between two frames still re-keys the cache.
+pub(crate) fn thinking_expanded_key(expanded: &std::collections::HashSet<u64>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut sorted: Vec<u64> = expanded.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    sorted.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Clone)]
@@ -500,7 +512,7 @@ struct CompletedMsgCacheKey {
     messages_len: usize,
     annotations_ptr: usize,
     annotations_len: usize,
-    thinking_expanded_len: usize,
+    thinking_expanded: u64,
 }
 
 #[derive(Clone)]
@@ -1559,7 +1571,8 @@ struct AgentViewCacheKey {
     agent_id: String,
     version: u64,
     width: u16,
-    expanded: usize,
+    /// The expanded thinking blocks (the set's contents, not its size).
+    expanded: u64,
     accent: Color,
     anim: u64,
 }
@@ -1569,6 +1582,8 @@ struct AgentViewCache {
     items: Vec<RenderedLineItem>,
     dropped_turns: usize,
     dropped_steps: usize,
+    /// Where in `items` the "N earlier steps not kept" marker goes.
+    steps_marker_at: usize,
     status: Option<String>,
 }
 
@@ -1630,6 +1645,24 @@ fn agent_transcript_body(
     build_view_items(app, &conversation, width)
 }
 
+/// Index in the agent view's `body` right after the prompt of the oldest
+/// kept turn (where the "N earlier steps not kept" marker belongs), or 0
+/// when the transcript has no user message.
+fn first_prompt_end(
+    state: &claurst_query::TranscriptState,
+    body: &[RenderedLineItem],
+    width: u16,
+) -> usize {
+    let Some(user_index) = state.messages.iter().position(|m| m.role == Role::User) else {
+        return 0;
+    };
+    let prompt_lines = render_transcript_user_message(&state.messages[user_index], None, width).len();
+    body.iter()
+        .position(|item| item.is_header && item.message_index == Some(user_index))
+        .map(|start| (start + prompt_lines).min(body.len()))
+        .unwrap_or(0)
+}
+
 /// Lines of the agent view (see [`render_agent_transcript`]).
 fn agent_transcript_items(
     app: &App,
@@ -1676,7 +1709,7 @@ fn agent_transcript_items(
         agent_id: view.agent_id.clone(),
         version: transcript.version(),
         width,
-        expanded: app.thinking_expanded.len(),
+        expanded: thinking_expanded_key(&app.thinking_expanded),
         accent: app.accent_color,
         anim: if running { app.frame_count / 2 } else { 0 },
     };
@@ -1685,13 +1718,22 @@ fn agent_transcript_items(
             .borrow()
             .as_ref()
             .filter(|c| c.key == key)
-            .map(|c| (c.items.clone(), c.dropped_turns, c.dropped_steps, c.status.clone()))
+            .map(|c| {
+                (
+                    c.items.clone(),
+                    c.dropped_turns,
+                    c.dropped_steps,
+                    c.steps_marker_at,
+                    c.status.clone(),
+                )
+            })
     });
-    let (body, dropped_turns, dropped_steps, status) = match cached {
+    let (body, dropped_turns, dropped_steps, steps_marker_at, status) = match cached {
         Some(hit) => hit,
         None => {
             let snapshot = transcript.lock().clone();
             let body = agent_transcript_body(app, &snapshot, width);
+            let steps_marker_at = first_prompt_end(&snapshot, &body, width);
             #[cfg(test)]
             AGENT_VIEW_BUILDS.with(|n| n.set(n.get() + 1));
             let status = snapshot.status.clone().filter(|_| snapshot.running);
@@ -1701,39 +1743,54 @@ fn agent_transcript_items(
                     items: body.clone(),
                     dropped_turns: snapshot.dropped_turns,
                     dropped_steps: snapshot.dropped_steps,
+                    steps_marker_at,
                     status: status.clone(),
                 });
             });
-            (body, snapshot.dropped_turns, snapshot.dropped_steps, status)
+            (
+                body,
+                snapshot.dropped_turns,
+                snapshot.dropped_steps,
+                steps_marker_at,
+                status,
+            )
         }
     };
-    let mut markers = Vec::new();
+    // Whole turns dropped came before everything kept: their marker goes
+    // on top.
     if dropped_turns > 0 {
-        markers.push(format!(
-            "  \u{2026} {} earlier turn{} not kept",
-            dropped_turns,
-            if dropped_turns == 1 { "" } else { "s" }
-        ));
-    }
-    if dropped_steps > 0 {
-        markers.push(format!(
-            "  \u{2026} {} earlier step{} not kept",
-            dropped_steps,
-            if dropped_steps == 1 { "" } else { "s" }
-        ));
-    }
-    if !markers.is_empty() {
         push_rendered_items(
             &mut items,
-            markers
-                .into_iter()
-                .map(|m| Line::from(Span::styled(m, dim)))
-                .collect(),
+            vec![Line::from(Span::styled(
+                format!(
+                    "  \u{2026} {} earlier turn{} not kept",
+                    dropped_turns,
+                    if dropped_turns == 1 { "" } else { "s" }
+                ),
+                dim,
+            ))],
             None,
             false,
         );
     }
     push_blank_item(&mut items);
+    // Steps dropped from the oldest kept turn came after its prompt and
+    // before its kept steps: their marker goes right after that prompt.
+    let mut body = body;
+    if dropped_steps > 0 {
+        let marker = Line::from(Span::styled(
+            format!(
+                "  \u{2026} {} earlier step{} not kept",
+                dropped_steps,
+                if dropped_steps == 1 { "" } else { "s" }
+            ),
+            dim,
+        ));
+        let mut marker_items = Vec::new();
+        push_rendered_items(&mut marker_items, vec![marker], None, false);
+        let at = steps_marker_at.min(body.len());
+        body.splice(at..at, marker_items);
+    }
     items.extend(body);
     if let Some(status) = status {
         push_rendered_items(
@@ -2076,7 +2133,7 @@ fn render_message_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
         messages_len: app.messages.len(),
         annotations_ptr: app.system_annotations.as_ptr() as usize,
         annotations_len: app.system_annotations.len(),
-        thinking_expanded_len: app.thinking_expanded.len(),
+        thinking_expanded: thinking_expanded_key(&app.thinking_expanded),
     };
     if let Some(lines) = MESSAGE_LINES_CACHE.with(|cache| {
         cache
@@ -2140,7 +2197,7 @@ fn render_streaming_items(app: &App, width: u16) -> Vec<RenderedLineItem> {
         messages_len: total,
         annotations_ptr: app.system_annotations.as_ptr() as usize,
         annotations_len: app.system_annotations.len(),
-        thinking_expanded_len: app.thinking_expanded.len(),
+        thinking_expanded: thinking_expanded_key(&app.thinking_expanded),
     };
 
     // Committed prefix: messages before the live turn. Stable across streaming
