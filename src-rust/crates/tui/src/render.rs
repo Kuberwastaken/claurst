@@ -2932,7 +2932,7 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
                 ),
                 Span::styled(format!(" {status}"), Style::default().fg(dim)),
                 Span::styled(
-                    " \u{00b7} enter sends \u{00b7} ctrl+enter sends now \u{00b7} esc interrupts / back",
+                    " \u{00b7} enter sends \u{00b7} ctrl+enter or /now sends now \u{00b7} esc interrupts / back",
                     Style::default().fg(dim),
                 ),
             ])
@@ -3389,6 +3389,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 "esc interrupt",
                 Style::default().fg(Color::DarkGray),
             ));
+            // A foreground agent or command can be moved to the background;
+            // /bg works where the terminal keeps Ctrl+B (a browser).
+            if claurst_core::foreground_jobs::global_foreground_jobs().is_busy() {
+                spans.push(Span::styled(
+                    " \u{00b7} ctrl+b or /bg background",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
         }
 
         // A successful agent just left the agent panel: point at /tasks.

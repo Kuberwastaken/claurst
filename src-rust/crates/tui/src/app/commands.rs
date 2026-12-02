@@ -63,6 +63,10 @@ pub(super) const PROMPT_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("stats", "Open token and cost stats"),
     ("survey", "Open session feedback survey"),
     ("theme", "Open the theme picker"),
+    ("now", "In an agent's view: /now <message> sends it now, interrupting its turn (the same as Ctrl+Enter)"),
+    ("tasklist", "Show the team task list (the same as Ctrl+T); runs at once, also mid-turn"),
+    ("stopall", "Stop all background agents; type it twice to confirm (the same as Ctrl+X Ctrl+K)"),
+    ("bg", "Move the running foreground agent or command to the background (the same as Ctrl+B)"),
     ("turns", "Set the max turn limit for this session, e.g. /turns 25, or /turns off for no limit (the default)"),
     ("ultrareview", "Run an exhaustive multi-dimensional code review"),
     ("update", "Check for updates and upgrade to the latest version"),
@@ -82,7 +86,8 @@ pub(super) fn help_command_category(name: &str) -> &'static str {
         | "cc-statusline" => {
             "Workspace"
         }
-        "agent" | "agents" | "memory" | "plugin" | "poke" | "survey" | "turns" => "Tools",
+        "agent" | "agents" | "memory" | "plugin" | "poke" | "survey" | "turns" | "tasklist"
+        | "stopall" | "bg" => "Tools",
         "session" | "sessions" | "resume" | "rename" | "fork" | "clear" | "new" | "move" | "compact"
         | "quit" | "exit" => "Session",
         _ => "Commands",
@@ -341,6 +346,16 @@ impl App {
             // Claude Code's /tasks: the live agent list (not a model prompt).
             "tasks" | "bashes" => {
                 self.open_agent_tasks();
+                true
+            }
+            "tasklist" | "team-tasks" | "stopall" | "bg" => {
+                self.run_immediate_slash_command(&format!("/{cmd}"))
+            }
+            // `/now <message>` is handled by an agent's view itself.
+            "now" => {
+                self.status_message = Some(
+                    "/now <message> works in an agent's view (open one from the panel or /tasks)".to_string(),
+                );
                 true
             }
             "diff" | "review" => {

@@ -507,7 +507,8 @@ pub fn render_tasks_overlay(frame: &mut Frame, overlay: &TasksOverlay, area: Rec
         Span::styled("Enter ", Style::default().fg(Color::DarkGray)),
         Span::raw("Toggle  "),
         Span::styled("Esc/Q ", Style::default().fg(Color::DarkGray)),
-        Span::raw("Close"),
+        Span::raw("Close  "),
+        Span::styled("(Ctrl+T or /tasklist)", Style::default().fg(Color::DarkGray)),
     ]);
 
     frame.render_widget(Paragraph::new(hint), hint_area);

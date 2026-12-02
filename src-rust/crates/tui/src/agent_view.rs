@@ -8,7 +8,10 @@
 //!   calls finish; a finished agent is resumed with its full history.
 //!   Messages not delivered yet show grey at the end of its transcript.
 //! - Ctrl+Enter sends now: the agent's current turn is interrupted and the
-//!   message goes in at once.
+//!   message goes in at once. Terminals without the kitty keyboard protocol
+//!   (xterm.js / ttyd, most others) send Ctrl+Enter as plain Enter, so
+//!   `/now <message>` does the same from any terminal. (Alt+Enter is not
+//!   used: it inserts a newline, as everywhere in the prompt.)
 //! - Esc while the agent is mid-turn interrupts that agent's turn only (never
 //!   the main session's); Esc again, or Left on an empty prompt, leaves.
 //! - `/compact`, `/clear` and `/rewind` act on the main session, so they ask
@@ -41,6 +44,10 @@ pub const BLOCKED_COMMANDS: &[&str] = &["model", "fast", "speed"];
 /// Ctrl+X Ctrl+K must be pressed twice within this window to stop all
 /// background agents.
 pub const STOP_ALL_WINDOW: Duration = Duration::from_secs(3);
+
+/// `/stopall` must be typed twice within this window (typing takes longer
+/// than a key chord).
+pub const STOP_ALL_COMMAND_WINDOW: Duration = Duration::from_secs(15);
 
 /// How long the view's status messages stay up.
 const NOTICE_SECS: u64 = 4;
@@ -177,6 +184,9 @@ impl App {
         let Some(command) = self.prompt_command() else {
             return true;
         };
+        if command == "now" {
+            return true;
+        }
         if CONFIRMED_COMMANDS.contains(&command.as_str()) {
             // The confirming Enter: the command that would run (the selected
             // suggestion, if one is still selected) is the one held.
@@ -242,6 +252,23 @@ impl App {
                     self.refresh_prompt_input();
                 }
                 if let Some(command) = self.prompt_command() {
+                    // `/now <message>`: send now (Ctrl+Enter without the key).
+                    if command == "now" {
+                        let text = self.take_input();
+                        let message = text
+                            .trim_start()
+                            .strip_prefix("/now")
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        if message.is_empty() {
+                            self.status_message =
+                                Some("Usage: /now <message> (sends it now, interrupting the agent's turn)".to_string());
+                        } else {
+                            self.send_to_agent(message, DeliveryMode::Now);
+                        }
+                        return true;
+                    }
                     if BLOCKED_COMMANDS.contains(&command.as_str()) {
                         self.push_notification(
                             NotificationKind::Warning,
@@ -340,6 +367,17 @@ impl App {
     /// member, and agents resumed or moved to the background). Sync agents
     /// the main turn waits on are left to Esc. Returns how many were stopped.
     pub fn stop_all_agents_chord(&mut self, now: Instant) -> usize {
+        self.stop_all_agents_confirmed(now, STOP_ALL_WINDOW, "Press Ctrl+X Ctrl+K again within 3 s")
+    }
+
+    /// `/stopall`: the same as Ctrl+X Ctrl+K, confirmed by typing it again
+    /// within [`STOP_ALL_COMMAND_WINDOW`] (the key chord cannot be sent from
+    /// some browser terminals).
+    pub fn stop_all_agents_command(&mut self, now: Instant) -> usize {
+        self.stop_all_agents_confirmed(now, STOP_ALL_COMMAND_WINDOW, "Type /stopall again within 15 s")
+    }
+
+    fn stop_all_agents_confirmed(&mut self, now: Instant, window: Duration, again: &str) -> usize {
         let registry = self.live_registry();
         let targets: Vec<String> = registry
             .snapshot()
@@ -349,14 +387,14 @@ impl App {
             .collect();
         let armed = self
             .stop_all_armed_at
-            .is_some_and(|at| now.saturating_duration_since(at) <= STOP_ALL_WINDOW);
+            .is_some_and(|at| now.saturating_duration_since(at) <= window);
         if !armed {
             self.stop_all_armed_at = Some(now);
             let message = if targets.is_empty() {
                 "No background agents are running.".to_string()
             } else {
                 format!(
-                    "Press Ctrl+X Ctrl+K again within 3 s to stop all {} background agent{}.",
+                    "{again} to stop all {} background agent{}.",
                     targets.len(),
                     if targets.len() == 1 { "" } else { "s" }
                 )
@@ -1208,6 +1246,30 @@ mod tests {
         let marker = row("7 earlier steps not kept");
         let kept = row("kept step reply");
         assert!(prompt < marker && marker < kept, "prompt {prompt}, marker {marker}, kept step {kept}");
+    }
+
+    /// Final wave M2: `/now <message>` in an agent's view sends now (the
+    /// Ctrl+Enter path), from terminals that cannot send Ctrl+Enter.
+    #[test]
+    fn slash_now_sends_now_in_the_agent_view() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        let session = agent(&r, "n1", "now target", AgentKind::Background);
+        // A run in progress (no turn yet): the message is queued for it.
+        let _start = session.begin_run(tokio_util::sync::CancellationToken::new());
+        open_first_row(&mut app);
+        type_text(&mut app, "/now stop and summarize");
+        assert!(app.agent_view_owns_enter(), "the view handles /now itself");
+        app.handle_key_event(key(KeyCode::Enter));
+        assert!(app.prompt_input.text.is_empty(), "taken from the prompt");
+        assert_eq!(session.pending_messages(), ["stop and summarize"], "sent without the /now");
+        type_text(&mut app, "/now");
+        app.handle_key_event(key(KeyCode::Enter));
+        assert!(app.status_message.as_deref().unwrap_or_default().starts_with("Usage: /now"));
+        // Outside an agent's view, /now explains where it works.
+        app.close_agent_view();
+        assert!(app.intercept_slash_command("now"));
+        assert!(app.status_message.as_deref().unwrap_or_default().contains("agent's view"));
     }
 
     #[test]

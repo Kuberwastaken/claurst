@@ -116,6 +116,12 @@ impl App {
         self.agent_tasks.open();
     }
 
+    /// `/tasklist`: open (or close) the team task list, the same as Ctrl+T.
+    pub fn toggle_team_task_list(&mut self) {
+        self.agent_tasks.close();
+        self.tasks_overlay.toggle();
+    }
+
     /// Slash commands that act at once even while the main session's turn
     /// is running (other slash commands wait for the turn to end). Returns
     /// `true` when `input` was such a command and it ran.
@@ -127,6 +133,20 @@ impl App {
         match name {
             "tasks" | "bashes" => {
                 self.open_agent_tasks();
+                true
+            }
+            // Panel actions bound to key chords some browser terminals
+            // keep for themselves (Ctrl+T, Ctrl+X Ctrl+K, Ctrl+B).
+            "tasklist" | "team-tasks" => {
+                self.toggle_team_task_list();
+                true
+            }
+            "stopall" => {
+                self.stop_all_agents_command(std::time::Instant::now());
+                true
+            }
+            "bg" => {
+                self.move_foreground_to_background();
                 true
             }
             _ => false,
@@ -278,7 +298,9 @@ pub fn render_agent_tasks(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("x ", key),
         Span::raw("stop / dismiss  "),
         Span::styled("esc ", key),
-        Span::raw("close"),
+        Span::raw("close  "),
+        Span::styled("/tasklist /stopall /bg", key),
+        Span::raw(" team tasks · stop all · to background"),
     ]);
     frame.render_widget(Paragraph::new(hint), hint_area);
 }
@@ -331,6 +353,41 @@ mod tests {
     /// /tasks lists running agents and finished ones, including those that
     /// left the panel; Enter opens the transcript view; x stops a running
     /// agent and dismisses finished rows; it opens immediately (also mid-turn).
+    /// Final wave I3: every chord-only panel action has a slash command that
+    /// runs at once, also mid-turn.
+    #[test]
+    fn slash_commands_for_the_chord_only_actions_run_mid_turn() {
+        let r = Arc::new(AgentRegistry::new(DEFAULT_RETENTION));
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.agents_panel = AgentsPanelState::with_registry(r.clone());
+        app.is_streaming = true; // a main turn is running
+        // /tasklist toggles the team task list.
+        assert!(app.run_immediate_slash_command("/tasklist"));
+        assert!(app.tasks_overlay.visible);
+        assert!(app.run_immediate_slash_command("/tasklist"));
+        assert!(!app.tasks_overlay.visible);
+        // /stopall asks for confirmation, then stops the background agents.
+        agent(&r, "s1", "stop me one");
+        let token = tokio_util::sync::CancellationToken::new();
+        r.set_cancel_token("s1", token.clone());
+        assert!(app.run_immediate_slash_command("/stopall"));
+        assert!(!token.is_cancelled(), "the first /stopall only asks");
+        assert!(app.run_immediate_slash_command("/stopall"));
+        assert!(token.is_cancelled(), "the second stops");
+        // /bg signals the foreground job.
+        let jobs = claurst_core::foreground_jobs::global_foreground_jobs();
+        let job = jobs.register("agent: fw slash bg".to_string());
+        assert!(app.run_immediate_slash_command("/bg"));
+        assert!(
+            futures::FutureExt::now_or_never(job.backgrounded()).is_some(),
+            "the foreground job was signalled to move"
+        );
+        // Through the normal (idle) path too.
+        app.is_streaming = false;
+        assert!(app.intercept_slash_command_with_args("tasklist", ""));
+        assert!(app.tasks_overlay.visible);
+    }
+
     #[test]
     fn tasks_lists_agents_opens_transcripts_and_stops_or_dismisses() {
         let r = Arc::new(AgentRegistry::new(DEFAULT_RETENTION));
