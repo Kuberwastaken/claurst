@@ -874,3 +874,133 @@ async fn ctrl_b_moves_a_foreground_sync_agent_to_the_background() {
     assert!(task.render_output().contains("late result"));
 }
 
+struct AllowAllHandler;
+impl claurst_core::permissions::PermissionHandler for AllowAllHandler {
+    fn check_permission(
+        &self,
+        _request: &claurst_core::permissions::PermissionRequest,
+    ) -> claurst_core::permissions::PermissionDecision {
+        claurst_core::permissions::PermissionDecision::Allow
+    }
+    fn request_permission(
+        &self,
+        _request: &claurst_core::permissions::PermissionRequest,
+    ) -> claurst_core::permissions::PermissionDecision {
+        claurst_core::permissions::PermissionDecision::Allow
+    }
+}
+
+/// T4 with a tool running: stopping an agent while its Bash command runs
+/// ends the agent at once (the command is killed), not when the command
+/// would have finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_an_agent_mid_tool_call_ends_it_at_once() {
+    let (address, _bodies) = serve_recorded(vec![
+        Step::Tool { name: "Bash", args: r#"{"command":"sleep 31339"}"# },
+        Step::Text("never reached"),
+    ])
+    .await;
+    let mut ctx = context_for(address);
+    ctx.permission_handler = Arc::new(AllowAllHandler);
+    ctx.working_dir = std::env::temp_dir();
+    let id = start_background(&ctx, "p2 stop mid tool").await;
+    wait_for("p2 stop mid tool", |e| {
+        matches!(&e.activity, claurst_core::agent_registry::AgentActivity::Tool(n) if n == "Bash")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    assert!(global_agent_registry().cancel(&id));
+    let e = wait_for("p2 stop mid tool", |e| e.status.is_terminal()).await;
+    assert_eq!(e.status, AgentStatus::Stopped);
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+/// Upstream bug fixed with phase 2: the provider path (every non-Anthropic
+/// provider, custom-openai included) ran tool calls without watching
+/// the cancel token, so Esc / a stop only took effect once the command
+/// finished. Now the call in flight is abandoned (and its PTY child killed)
+/// at once, every tool_use still gets a tool_result, and the loop returns
+/// Cancelled without sending the results back to the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_path_cancel_abandons_the_running_tool_at_once() {
+    let (address, bodies) = serve_recorded(vec![
+        Step::Tool { name: "Bash", args: r#"{"command":"sleep 31340"}"# },
+        Step::Text("must not be requested"),
+    ])
+    .await;
+    let mut ctx = context_for(address);
+    ctx.permission_handler = Arc::new(AllowAllHandler);
+    ctx.working_dir = std::env::temp_dir();
+    let provider_registry = claurst_api::ProviderRegistry::from_config(
+        &ctx.config,
+        claurst_api::client::ClientConfig {
+            api_key: "test-key".to_string(),
+            ..Default::default()
+        },
+    );
+    let config = QueryConfig {
+        model: "llama-cpp/test-model".to_string(),
+        max_turns: 3,
+        provider_registry: Some(Arc::new(provider_registry)),
+        ..Default::default()
+    };
+    let client = claurst_api::AnthropicClient::new(claurst_api::client::ClientConfig {
+        api_key: "test-key".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    let tools = claurst_tools::all_tools();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let loop_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        let mut messages = vec![claurst_core::types::Message::user("run it")];
+        let outcome = run_query_loop(
+            &client,
+            &mut messages,
+            &tools,
+            &ctx,
+            &config,
+            claurst_core::cost::CostTracker::new(),
+            Some(tx),
+            loop_cancel,
+            None,
+        )
+        .await;
+        (outcome, messages)
+    });
+    // Wait for the Bash call to start.
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap() {
+            Some(QueryEvent::ToolStart { tool_name, .. }) if tool_name == "Bash" => break,
+            Some(_) => continue,
+            None => panic!("loop ended before the tool started"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    let (outcome, messages) = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the loop returns right after the cancel")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(matches!(outcome, QueryOutcome::Cancelled));
+    let last = messages.last().unwrap();
+    assert_eq!(last.role, claurst_core::types::Role::User);
+    assert!(
+        last.content_blocks().iter().any(|b| matches!(
+            b,
+            claurst_core::types::ContentBlock::ToolResult { is_error: Some(true), .. }
+        )),
+        "the tool_use is answered"
+    );
+    assert!(last.get_all_text().contains("cancelled") || format!("{last:?}").contains("cancelled"));
+    assert_eq!(bodies.lock().unwrap().len(), 1, "no request after the cancel");
+    // The command was killed with its future.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    if let Ok(out) = std::process::Command::new("pgrep").arg("-f").arg("sleep 31340").output() {
+        assert!(out.stdout.is_empty(), "sleep still running");
+    }
+}

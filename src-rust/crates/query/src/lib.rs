@@ -1707,6 +1707,12 @@ pub async fn run_query_loop(
                             batch_rejection: claurst_tools::BatchRejection::default(),
                             ..tool_ctx.clone()
                         };
+                        // A cancel (Esc, a stopped agent, a parent cancel)
+                        // abandons the call in flight at once, as the
+                        // Anthropic path's batch does (issue #218); the calls
+                        // left are answered as cancelled so every tool_use
+                        // still gets its tool_result.
+                        let mut batch_cancelled = false;
                         for (tool_id, tool_name, tool_input) in tool_use_blocks {
                             // Notify TUI that a tool is starting (matches Anthropic path).
                             if let Some(ref tx) = event_tx {
@@ -1721,10 +1727,20 @@ pub async fn run_query_loop(
                                 // be parsed — return an error the model can see
                                 // and recover from (issues #215, #439).
                                 invalid_tool_input_result(&tool_name, err)
+                            } else if batch_cancelled || batch_ctx.cancel_token.is_cancelled() {
+                                batch_cancelled = true;
+                                ToolResult::error(TOOL_CANCELLED_MSG)
                             } else if batch_ctx.batch_rejection.is_rejected() {
                                 ToolResult::error(claurst_tools::BATCH_REJECTED_MSG)
                             } else {
-                                run_tool_with_hooks(&tool_name, tool_input, tools, &batch_ctx).await
+                                tokio::select! {
+                                    biased;
+                                    _ = batch_ctx.cancel_token.cancelled() => {
+                                        batch_cancelled = true;
+                                        ToolResult::error(TOOL_CANCELLED_MSG)
+                                    }
+                                    result = run_tool_with_hooks(&tool_name, tool_input, tools, &batch_ctx) => result,
+                                }
                             };
                             if let Some(ref tx) = event_tx {
                                 let _ = tx.send(QueryEvent::ToolEnd {
@@ -1762,6 +1778,11 @@ pub async fn run_query_loop(
                         }
                         messages.push(results_msg);
                         persist_step(config, messages);
+                        // Cancelled mid-batch: stop now rather than send the
+                        // (cancelled) results back to the model.
+                        if batch_cancelled {
+                            return QueryOutcome::Cancelled;
+                        }
                         continue; // loop for next turn
                     }
 
