@@ -1667,3 +1667,55 @@ async fn the_answer_of_a_model_resumed_agent_returns_to_the_sender() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].starts_with("[Reply from fw reply target") && got[0].contains("third answer: 43"), "{got:?}");
 }
+
+/// Residual pass FW-4: a model message that arrives while a RESUMED run is
+/// being stopped gets the answer of the run it starts, not the stopped
+/// run's "cancelled" result; the stopped run's own sender gets that one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_during_the_stop_of_a_resumed_run_gets_the_next_runs_answer() {
+    use claurst_core::agent_registry::{AgentReply, ReplySink};
+    use claurst_tools::Tool as _;
+    let (address, bodies) = serve_recorded(vec![
+        Step::Text("first answer"),
+        Step::Hang,
+        Step::Text("answer after the stop"),
+    ])
+    .await;
+    let ctx = context_for(address);
+    let result = crate::agent_tool::AgentTool.execute(agent_input("fw4 target", false), &ctx).await;
+    assert_eq!(result.content, "first answer");
+    let id = entry_named("fw4 target").unwrap().id;
+    let session = session_of(&id);
+    let got: Arc<StdMutex<Vec<(&'static str, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+    let sink = |tag: &'static str| -> ReplySink {
+        let got = got.clone();
+        Arc::new(move |reply: &AgentReply| got.lock().unwrap().push((tag, reply.text.clone())))
+    };
+    // Resumed run R1 (its request hangs).
+    let first = session.deliver_with_reply("first message", crate::DeliveryMode::Queued, Some(sink("m1")));
+    assert_eq!(first, crate::Delivery::Resumed);
+    for _ in 0..500 {
+        if bodies.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bodies.lock().unwrap().len(), 2, "R1 is waiting for the model");
+    // Stop R1; a message arrives while it is being stopped (no await in
+    // between: the run cannot end first on this single-threaded runtime).
+    assert!(global_agent_registry().cancel(&id));
+    let second = session.deliver_with_reply("second message", crate::DeliveryMode::Queued, Some(sink("m2")));
+    assert_eq!(second, crate::Delivery::AfterStop);
+    for _ in 0..1000 {
+        if got.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let got = got.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    let m1 = got.iter().find(|(tag, _)| *tag == "m1").expect("m1 answered");
+    let m2 = got.iter().find(|(tag, _)| *tag == "m2").expect("m2 answered");
+    assert!(!m1.1.contains("answer after the stop"), "R1's sender gets R1's end: {m1:?}");
+    assert!(m2.1.contains("answer after the stop"), "the message during the stop gets R2's answer: {m2:?}");
+}

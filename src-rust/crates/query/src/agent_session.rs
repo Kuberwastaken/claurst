@@ -121,10 +121,10 @@ struct SessionState {
     /// parent cancel while it was ending): its end lands later, so a resume
     /// must take the still-running entry over (`adopt_with_cancel_token`).
     dropped_unfinished: bool,
-    /// Where the answer of the next resumed run goes: the senders of model
-    /// messages that resumed this agent (SendMessage). Taken when that run
-    /// ends.
-    reply_sinks: Vec<ReplySink>,
+    /// Where the answers to the messages in `after_stop` go (their senders,
+    /// SendMessage): handed to the resume those messages start, never to
+    /// the run being stopped.
+    after_stop_sinks: Vec<ReplySink>,
 }
 
 /// A run that has been marked started ([`AgentSession::begin_run`]): from
@@ -312,7 +312,7 @@ impl AgentSession {
                 // Being stopped: the queue is dropped when the run ends, so
                 // keep this message for the resume that follows.
                 state.after_stop.push(text.to_string());
-                state.reply_sinks.extend(reply);
+                state.after_stop_sinks.extend(reply);
                 return Delivery::AfterStop;
             }
             self.queue.push(
@@ -353,9 +353,8 @@ impl AgentSession {
         state.running = true;
         state.agent_token = Some(token.clone());
         state.dropped_unfinished = false;
-        state.reply_sinks.extend(reply);
         drop(state);
-        runtime.spawn(self.clone().resume_run(context, token));
+        runtime.spawn(self.clone().resume_run(context, token, reply.into_iter().collect()));
         Delivery::Resumed
     }
 
@@ -558,6 +557,8 @@ impl AgentSession {
         for text in std::mem::take(&mut state.after_stop) {
             self.queue.push(QueuedCommand::InjectUserMessage(text), CommandPriority::Normal);
         }
+        // Their senders get the answer of the resume those messages start.
+        let sinks = std::mem::take(&mut state.after_stop_sinks);
         let context = self
             .resume
             .lock()
@@ -571,7 +572,7 @@ impl AgentSession {
                 state.agent_token = Some(token.clone());
                 state.dropped_unfinished = false;
                 drop(state);
-                runtime.spawn(self.clone().resume_run(context, token));
+                runtime.spawn(self.clone().resume_run(context, token, sinks));
             }
             (false, _, _) => {
                 let dropped = self.queue.drain().len();
@@ -580,8 +581,30 @@ impl AgentSession {
                     NoteKind::Warning,
                 );
                 state.running = false;
+                drop(state);
+                self.reply_not_delivered(sinks, "the agent cannot be resumed");
             }
-            _ => state.running = false,
+            _ => {
+                state.running = false;
+                drop(state);
+                self.reply_not_delivered(sinks, "the agent ended without reading it");
+            }
+        }
+    }
+
+    /// Tell the senders of messages that never reached the agent.
+    fn reply_not_delivered(&self, sinks: Vec<ReplySink>, why: &str) {
+        if sinks.is_empty() {
+            return;
+        }
+        let reply = AgentReply {
+            agent_id: self.id().to_string(),
+            name: self.name().to_string(),
+            status: AgentStatus::Stopped,
+            text: format!("[Message not delivered to {}: {why}]", self.name()),
+        };
+        for sink in sinks {
+            sink(&reply);
         }
     }
 
@@ -589,7 +612,15 @@ impl AgentSession {
     /// Runs detached (the parent already has the first result), so a sync
     /// agent is shown as a background agent from now on. It gets a fresh
     /// stop token: the turn that started the agent may be long over.
-    async fn resume_run(self: Arc<Self>, context: Arc<ResumeContext>, token: CancellationToken) {
+    ///
+    /// `sinks` receive this run's answer: the senders of the model messages
+    /// that started it (and only those).
+    async fn resume_run(
+        self: Arc<Self>,
+        context: Arc<ResumeContext>,
+        token: CancellationToken,
+        sinks: Vec<ReplySink>,
+    ) {
         let context = match &context.worktree {
             Some((root, worktree)) if !worktree.exists() => {
                 match crate::agent_tool::create_worktree(root, self.id()).await {
@@ -646,7 +677,7 @@ impl AgentSession {
         let id = self.id().to_string();
         // Resumed by a model message: the answer must be readable, so an
         // agent that was sync (no monitor entry) gets one now.
-        let model_resume = !self.state.lock().reply_sinks.is_empty();
+        let model_resume = !sinks.is_empty();
         let tasks = claurst_core::tasks::global_registry();
         if model_resume && tasks.get(&id).is_none() {
             let mut task = claurst_core::tasks::BackgroundTask::new(format!("subagent: {}", self.name()));
@@ -661,7 +692,6 @@ impl AgentSession {
             crate::agent_tool::report_background_completion(&id, self.name(), &outcome, None);
         }
         // The answer goes back to whoever resumed the agent by a message.
-        let sinks = std::mem::take(&mut self.state.lock().reply_sinks);
         if !sinks.is_empty() {
             let reply = AgentReply {
                 agent_id: id,
