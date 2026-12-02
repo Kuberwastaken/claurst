@@ -14,6 +14,7 @@
 
 pub mod agent_events;
 pub mod agent_tool;
+pub mod agent_transcript;
 pub mod auto_dream;
 pub mod away_summary;
 pub mod command_queue;
@@ -33,6 +34,10 @@ pub use agent_events::{
     subscribe_agent_events, AgentEvent, AgentEventKind, AgentRun, ProgressState,
 };
 pub use agent_tool::{init_team_swarm_runner, AgentTool};
+pub use agent_transcript::{
+    AgentTranscript, NoteKind, ToolCallStatus, TranscriptNote, TranscriptState,
+    TranscriptToolCall,
+};
 pub use command_queue::{drain_command_queue, CommandPriority, CommandQueue, QueuedCommand};
 pub use compact::{
     auto_compact_if_needed, auto_compact_threshold, calculate_messages_to_keep_index,

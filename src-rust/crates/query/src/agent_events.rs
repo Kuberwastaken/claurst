@@ -11,7 +11,15 @@
 //! agent id, on a process-wide broadcast bus ([`subscribe_agent_events`]).
 //! Token usage needs no event: the loop adds it to the per-agent tracker,
 //! which forwards it to the session tracker.
+//!
+//! When the agent has a transcript store ([`AgentTranscript`]), the forwarder
+//! appends every event to it before republishing, so the store never depends
+//! on a bus subscriber keeping up. The forwarder also records the agent's end
+//! (registry, transcript, `Finished` event) after its final drain, so
+//! `Finished` is always the agent's last event on the bus, even when the run
+//! is dropped while `finish` waits.
 
+use crate::agent_transcript::AgentTranscript;
 use crate::QueryEvent;
 use claurst_api::streaming::ContentDelta;
 use claurst_api::{AnthropicStreamEvent, ModelRegistry};
@@ -50,6 +58,8 @@ pub enum AgentEventKind {
         team_id: Option<String>,
         model: String,
     },
+    /// A finished agent runs again under the same id (it was messaged).
+    Resumed,
     /// An event from the agent's own query loop.
     Query(QueryEvent),
     /// The agent moved between non-terminal states (running / waiting).
@@ -187,68 +197,125 @@ pub fn apply_query_event(
     }
 }
 
-/// What the forwarder publishes after its final drain: `Some` carries the
-/// `Finished` event of a run dropped without `finish`, so that event is
-/// the last one on the bus for the agent.
-type StopSignal = Option<AgentEvent>;
+/// How the forwarder ends after its final drain.
+enum StopSignal {
+    /// `AgentRun::finish`: record this end (registry, transcript) and
+    /// publish `Finished` when this end won.
+    Finish { status: AgentStatus, result: String },
+    /// The run was dropped without `finish`: the registry is already
+    /// marked; record the end in the transcript and publish the `Finished`
+    /// event (when the drop's end won).
+    Dropped {
+        status: AgentStatus,
+        event: Option<AgentEvent>,
+    },
+}
 
-/// Consume `rx` until `stop` fires; then drain what is already queued,
-/// publish the signal's `Finished` event (if any) and exit. A clone of the
-/// sender kept alive elsewhere cannot keep the forwarder (and so
-/// `AgentRun::finish`) waiting forever. If `rx` closes first, the forwarder
-/// still waits for `stop`, so a `Finished` event sent on drop is never lost.
+/// Record an end decided by `finish`: mark the registry, note it in the
+/// transcript and publish `Finished` when this end won. Returns whether it
+/// won (the first end wins).
+fn record_finish(
+    registry: &AgentRegistry,
+    transcript: Option<&AgentTranscript>,
+    agent_id: &str,
+    status: AgentStatus,
+    result: String,
+) -> bool {
+    let marked = registry.finish(agent_id, status.clone(), result_preview(&result));
+    if let Some(transcript) = transcript {
+        let shown = if marked {
+            status.clone()
+        } else {
+            registry
+                .get(agent_id)
+                .map(|e| e.status)
+                .unwrap_or_else(|| status.clone())
+        };
+        transcript.on_finished(&shown);
+    }
+    if marked {
+        publish_agent_event(AgentEvent {
+            agent_id: agent_id.to_string(),
+            kind: AgentEventKind::Finished { status, result },
+        });
+    }
+    marked
+}
+
+/// Consume `rx` until `stop` fires; then drain what is already queued and
+/// record the end the signal carries (see [`StopSignal`]), so the agent's
+/// `Finished` event is its last one on the bus. A clone of the sender kept
+/// alive elsewhere cannot keep the forwarder (and so `AgentRun::finish`)
+/// waiting forever. If `rx` closes first, the forwarder still waits for
+/// `stop`, so an end is never lost. Returns whether a `finish` end won.
 async fn forward_events(
     registry: Arc<AgentRegistry>,
     agent_id: String,
+    transcript: Option<Arc<AgentTranscript>>,
     mut rx: mpsc::UnboundedReceiver<QueryEvent>,
     mut stop: oneshot::Receiver<StopSignal>,
-) {
+) -> bool {
     let mut state = ProgressState::default();
     let handle = |event: QueryEvent, state: &mut ProgressState| {
         apply_query_event(&registry, &agent_id, &event, state);
+        if let Some(transcript) = &transcript {
+            transcript.apply(&event);
+        }
         publish_agent_event(AgentEvent {
             agent_id: agent_id.clone(),
             kind: AgentEventKind::Query(event),
         });
     };
-    loop {
+    let signal = loop {
         tokio::select! {
             biased;
             event = rx.recv() => match event {
                 Some(event) => handle(event, &mut state),
-                None => {
-                    if let Ok(Some(finished)) = (&mut stop).await {
-                        publish_agent_event(finished);
-                    }
-                    return;
-                }
+                None => break (&mut stop).await.ok(),
             },
             signal = &mut stop => {
                 while let Ok(event) = rx.try_recv() {
                     handle(event, &mut state);
                 }
-                if let Ok(Some(finished)) = signal {
-                    publish_agent_event(finished);
-                }
-                return;
+                break signal.ok();
             }
         }
+    };
+    match signal {
+        Some(StopSignal::Finish { status, result }) => {
+            record_finish(&registry, transcript.as_deref(), &agent_id, status, result)
+        }
+        Some(StopSignal::Dropped { status, event }) => {
+            if let Some(transcript) = &transcript {
+                transcript.on_finished(&status);
+            }
+            if let Some(event) = event {
+                publish_agent_event(event);
+            }
+            false
+        }
+        // The run was dropped without a signal (its stop sender vanished):
+        // `Drop` always sends one, so this only happens if the task is torn
+        // down with the runtime.
+        None => false,
     }
 }
 
 /// One sub-agent's registration, event plumbing and usage tracker for the
-/// duration of its loop.
+/// duration of one run of its loop. A resumed agent gets a new run under
+/// the same id ([`AgentRun::resume`]).
 pub struct AgentRun {
     id: String,
     registry: Arc<AgentRegistry>,
     cost_tracker: Arc<CostTracker>,
+    transcript: Option<Arc<AgentTranscript>>,
     event_tx: Option<mpsc::UnboundedSender<QueryEvent>>,
     stop_tx: Option<oneshot::Sender<StopSignal>>,
-    forwarder: Option<JoinHandle<()>>,
-    /// The end `finish` is recording; used if the run is dropped while
-    /// `finish` awaits the forwarder, so a completed run is not recorded
-    /// as stopped.
-    pending: Option<(AgentStatus, String)>,
+    forwarder: Option<JoinHandle<bool>>,
+    /// `finish` handed its end to the forwarder: if the run is dropped
+    /// while `finish` waits, the forwarder still records that end, after
+    /// its last queued event.
+    finishing: bool,
     finished: bool,
 }
 
@@ -259,6 +326,17 @@ impl AgentRun {
         registry: Arc<AgentRegistry>,
         spec: AgentSpec,
         cost_tracker: Arc<CostTracker>,
+    ) -> Self {
+        Self::start_with_transcript(registry, spec, cost_tracker, None)
+    }
+
+    /// [`start`](Self::start) with a transcript store the forwarder feeds
+    /// with every event of this agent.
+    pub fn start_with_transcript(
+        registry: Arc<AgentRegistry>,
+        spec: AgentSpec,
+        cost_tracker: Arc<CostTracker>,
+        transcript: Option<Arc<AgentTranscript>>,
     ) -> Self {
         let id = spec.id.clone();
         // Register first so a bus subscriber reacting to Started finds the
@@ -271,21 +349,73 @@ impl AgentRun {
             model: spec.model.clone(),
         };
         registry.register(spec, cost_tracker.clone());
+        if let Some(transcript) = &transcript {
+            transcript.on_running();
+        }
         publish_agent_event(AgentEvent {
             agent_id: id.clone(),
             kind: started,
         });
+        Self::with_forwarder(id, registry, cost_tracker, transcript)
+    }
+
+    /// Run a finished agent again under the same id: its registry entry is
+    /// reopened (counters, usage and handles kept). If the entry has been
+    /// pruned meanwhile it is registered again from `spec` with the same
+    /// tracker; the caller re-attaches its handles. Returns the run and
+    /// whether the entry had to be registered again.
+    pub fn resume(
+        registry: Arc<AgentRegistry>,
+        spec: AgentSpec,
+        cost_tracker: Arc<CostTracker>,
+        transcript: Option<Arc<AgentTranscript>>,
+    ) -> (Self, bool) {
+        let id = spec.id.clone();
+        let reregistered = if registry.reopen(&id) {
+            false
+        } else {
+            // Not reopenable: pruned (or, defensively, still marked
+            // running by a run that is ending). Register it afresh.
+            registry.register(spec, cost_tracker.clone());
+            true
+        };
+        if let Some(transcript) = &transcript {
+            transcript.on_resumed();
+        }
+        publish_agent_event(AgentEvent {
+            agent_id: id.clone(),
+            kind: AgentEventKind::Resumed,
+        });
+        (
+            Self::with_forwarder(id, registry, cost_tracker, transcript),
+            reregistered,
+        )
+    }
+
+    fn with_forwarder(
+        id: String,
+        registry: Arc<AgentRegistry>,
+        cost_tracker: Arc<CostTracker>,
+        transcript: Option<Arc<AgentTranscript>>,
+    ) -> Self {
         let (event_tx, rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
-        let forwarder = tokio::spawn(forward_events(registry.clone(), id.clone(), rx, stop_rx));
+        let forwarder = tokio::spawn(forward_events(
+            registry.clone(),
+            id.clone(),
+            transcript.clone(),
+            rx,
+            stop_rx,
+        ));
         Self {
             id,
             registry,
             cost_tracker,
+            transcript,
             event_tx: Some(event_tx),
             stop_tx: Some(stop_tx),
             forwarder: Some(forwarder),
-            pending: None,
+            finishing: false,
             finished: false,
         }
     }
@@ -311,66 +441,85 @@ impl AgentRun {
     }
 
     /// Mark the agent ended once every event its loop sent has been applied.
-    /// Returns `false` when it had already been marked ended elsewhere (the
-    /// first end wins).
+    /// The forwarder records the end after its final drain, so `Finished`
+    /// is the agent's last bus event even if this future is dropped while
+    /// it waits. Returns `false` when it had already been marked ended
+    /// elsewhere (the first end wins).
     pub async fn finish(mut self, status: AgentStatus, result: &str) -> bool {
-        self.pending = Some((status.clone(), result.to_string()));
         self.event_tx = None;
-        if let Some(stop) = self.stop_tx.take() {
-            let _ = stop.send(None);
+        self.finishing = true;
+        let signal = StopSignal::Finish {
+            status,
+            result: result.to_string(),
+        };
+        let unsent = match self.stop_tx.take() {
+            Some(stop) => stop.send(signal).err(),
+            None => Some(signal),
+        };
+        if let Some(StopSignal::Finish { status, result }) = unsent {
+            // The forwarder task is gone (it can only die with the runtime):
+            // record the end here.
+            self.finished = true;
+            return record_finish(&self.registry, self.transcript.as_deref(), &self.id, status, result);
         }
-        if let Some(forwarder) = self.forwarder.take() {
-            let _ = forwarder.await;
-        }
+        let marked = match self.forwarder.take() {
+            Some(forwarder) => forwarder.await.ok(),
+            None => None,
+        };
         self.finished = true;
-        let marked = self
-            .registry
-            .finish(&self.id, status.clone(), result_preview(result));
-        if marked {
-            publish_agent_event(AgentEvent {
-                agent_id: self.id.clone(),
-                kind: AgentEventKind::Finished {
-                    status,
-                    result: result.to_string(),
-                },
-            });
+        match marked {
+            Some(marked) => marked,
+            // The forwarder panicked before recording: the entry must not
+            // stay running.
+            None => record_finish(
+                &self.registry,
+                self.transcript.as_deref(),
+                &self.id,
+                AgentStatus::Failed("agent event forwarder failed".to_string()),
+                String::new(),
+            ),
         }
-        marked
     }
 }
 
 impl Drop for AgentRun {
     /// A run dropped without `finish` (its future was cancelled, e.g. by
     /// TeamDelete or a parent cancel) is marked stopped at once so it cannot
-    /// stay "running" forever; dropped while `finish` was already recording
-    /// an end, that end is kept. The forwarder publishes `Finished` after
-    /// its final drain, so it stays the agent's last bus event.
+    /// stay "running" forever, and the forwarder publishes `Finished` after
+    /// its final drain. A run dropped while `finish` waits needs nothing:
+    /// the forwarder already holds that end and records it after its last
+    /// queued event.
     fn drop(&mut self) {
-        if self.finished {
+        if self.finished || self.finishing {
             return;
         }
-        let (status, result) = self
-            .pending
-            .take()
-            .unwrap_or((AgentStatus::Stopped, String::new()));
-        let marked = self
-            .registry
-            .finish(&self.id, status.clone(), result_preview(&result));
-        let finished = marked.then(|| AgentEvent {
+        let marked = self.registry.finish(&self.id, AgentStatus::Stopped, None);
+        let event = marked.then(|| AgentEvent {
             agent_id: self.id.clone(),
-            kind: AgentEventKind::Finished { status, result },
+            kind: AgentEventKind::Finished {
+                status: AgentStatus::Stopped,
+                result: String::new(),
+            },
         });
-        match self.stop_tx.take() {
-            Some(stop) => {
-                // The forwarder is gone only if its task died; publish here.
-                if let Err(Some(event)) = stop.send(finished) {
-                    publish_agent_event(event);
+        // The transcript shows the end that won (an external stop may have
+        // been recorded first).
+        let status = if marked {
+            AgentStatus::Stopped
+        } else {
+            self.registry
+                .get(&self.id)
+                .map(|e| e.status)
+                .unwrap_or(AgentStatus::Stopped)
+        };
+        if let Some(stop) = self.stop_tx.take() {
+            // The forwarder is gone only if its task died; publish here.
+            if let Err(StopSignal::Dropped { status, event }) =
+                stop.send(StopSignal::Dropped { status, event })
+            {
+                if let Some(transcript) = &self.transcript {
+                    transcript.on_finished(&status);
                 }
-            }
-            // `finish` already signalled the forwarder and was dropped while
-            // waiting for it: publish directly.
-            None => {
-                if let Some(event) = finished {
+                if let Some(event) = event {
                     publish_agent_event(event);
                 }
             }
@@ -588,17 +737,100 @@ mod tests {
             AgentSpec::new("mid-finish", "x", AgentKind::Sync),
             CostTracker::new(),
         );
-        // One poll records the end and signals the forwarder, which has not
-        // run yet on this single-threaded runtime; then the future is dropped.
+        // One poll hands the end to the forwarder, which has not run yet
+        // on this single-threaded runtime; then the future is dropped.
         assert!(run.finish(AgentStatus::Done, "all good").now_or_never().is_none());
-        let e = r.get("mid-finish").unwrap();
-        assert_eq!(e.status, AgentStatus::Done, "not Stopped");
-        assert_eq!(e.result_preview.as_deref(), Some("all good"));
         let mine = bus_events_until_finished(&mut bus, "mid-finish").await;
         assert!(matches!(
             mine.last(),
             Some(AgentEventKind::Finished { status: AgentStatus::Done, result }) if result == "all good"
         ));
+        let e = r.get("mid-finish").unwrap();
+        assert_eq!(e.status, AgentStatus::Done, "not Stopped");
+        assert_eq!(e.result_preview.as_deref(), Some("all good"));
+    }
+
+    /// R1: dropped while `finish` waits, with events still queued for the
+    /// forwarder: `Finished` must still come after every one of them (it
+    /// used to be published from `Drop` before the forwarder drained).
+    #[tokio::test]
+    async fn drop_during_finish_publishes_finished_after_queued_events() {
+        use futures::FutureExt;
+        let r = registry();
+        let mut bus = subscribe_agent_events();
+        let transcript = AgentTranscript::new();
+        let run = AgentRun::start_with_transcript(
+            r.clone(),
+            AgentSpec::new("r1-order", "x", AgentKind::Sync),
+            CostTracker::new(),
+            Some(transcript.clone()),
+        );
+        let tx = run.event_sender().unwrap();
+        tx.send(tool_start("t1", "Read")).unwrap();
+        tx.send(tool_end("t1", "Read")).unwrap();
+        tx.send(QueryEvent::MessageCommitted(Message::assistant("answer"))).unwrap();
+        drop(tx);
+        // The forwarder has not run yet (single-threaded runtime): all three
+        // events are still queued when the finish future is dropped.
+        assert!(run.finish(AgentStatus::Done, "answer").now_or_never().is_none());
+        let mine = bus_events_until_finished(&mut bus, "r1-order").await;
+        let names: Vec<&str> = mine
+            .iter()
+            .map(|k| match k {
+                AgentEventKind::Started { .. } => "started",
+                AgentEventKind::Query(QueryEvent::ToolStart { .. }) => "tool_start",
+                AgentEventKind::Query(QueryEvent::ToolEnd { .. }) => "tool_end",
+                AgentEventKind::Query(QueryEvent::MessageCommitted(_)) => "committed",
+                AgentEventKind::Finished { status: AgentStatus::Done, .. } => "finished",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(names, ["started", "tool_start", "tool_end", "committed", "finished"]);
+        let e = r.get("r1-order").unwrap();
+        assert_eq!((e.status, e.tool_calls, e.turns), (AgentStatus::Done, 1, 1), "events applied before the end");
+        let state = transcript.lock();
+        assert!(!state.running, "the transcript saw the end too");
+        assert_eq!(state.tool_calls.len(), 1);
+        assert_eq!(state.messages.last().map(Message::get_all_text).as_deref(), Some("answer"));
+    }
+
+    #[tokio::test]
+    async fn resume_reopens_the_same_entry_or_registers_it_again() {
+        let r = registry();
+        let mut bus = subscribe_agent_events();
+        let tracker = CostTracker::new();
+        let spec = AgentSpec::new("again", "resumable", AgentKind::Background);
+        let run = AgentRun::start(r.clone(), spec.clone(), tracker.clone());
+        run.cost_tracker().add_usage(10, 1, 0, 0);
+        assert!(run.finish(AgentStatus::Done, "first").await);
+
+        let (run, reregistered) = AgentRun::resume(r.clone(), spec.clone(), tracker.clone(), None);
+        assert!(!reregistered, "the finished entry is reopened");
+        let e = r.get("again").unwrap();
+        assert_eq!(e.status, AgentStatus::Running);
+        assert_eq!(e.usage().input_tokens, 10, "usage carried over");
+        run.cost_tracker().add_usage(5, 0, 0, 0);
+        assert!(run.finish(AgentStatus::Done, "second").await);
+        assert_eq!(r.get("again").unwrap().usage().input_tokens, 15);
+        let mut kinds = Vec::new();
+        while let Ok(ev) = bus.try_recv() {
+            if ev.agent_id == "again" {
+                kinds.push(match ev.kind {
+                    AgentEventKind::Started { .. } => "started",
+                    AgentEventKind::Resumed => "resumed",
+                    AgentEventKind::Finished { .. } => "finished",
+                    _ => "other",
+                });
+            }
+        }
+        assert_eq!(kinds, ["started", "finished", "resumed", "finished"]);
+
+        // Pruned meanwhile: registered again under the same id.
+        r.dismiss("again");
+        let (run, reregistered) = AgentRun::resume(r.clone(), spec, tracker, None);
+        assert!(reregistered);
+        assert_eq!(r.get("again").unwrap().status, AgentStatus::Running);
+        assert!(run.finish(AgentStatus::Stopped, "").await);
     }
 
     #[test]
