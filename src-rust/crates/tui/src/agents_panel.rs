@@ -325,44 +325,89 @@ pub fn is_format_char(c: char) -> bool {
     )
 }
 
+/// Characters of agent-supplied text looked at per row. A row shows a few
+/// dozen columns, so this bounds the per-frame work even for megabytes of
+/// text (e.g. a name made of combining marks).
+pub const MAX_SCAN_CHARS: usize = 1024;
+
+/// Zero-width characters (combining / non-spacing marks) kept after one
+/// visible character; longer runs ("zalgo" text) are cut.
+pub const MAX_ZERO_WIDTH_RUN: usize = 2;
+
 /// Make agent-supplied text (names, activities, errors; possibly model
 /// output) safe for one panel row: the first non-blank line, trimmed,
 /// with control characters (Cc) turned into spaces and format characters
-/// (Cf: bidi overrides, zero-width characters, BOM, ...) dropped.
+/// (Cf: bidi overrides, zero-width characters, BOM, ...) dropped; runs of
+/// zero-width marks are capped and at most [`MAX_SCAN_CHARS`] are read.
 pub fn one_line(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    line.chars()
-        .filter(|&c| !is_format_char(c))
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    use unicode_width::UnicodeWidthChar;
+    // Bounded scan: never walk more than MAX_SCAN_CHARS of the input.
+    let mut line = String::new();
+    let mut zero_width_run = 0;
+    for c in text.chars().take(MAX_SCAN_CHARS) {
+        if c == '\n' {
+            if line.trim().is_empty() {
+                line.clear();
+                zero_width_run = 0;
+                continue;
+            }
+            break;
+        }
+        if is_format_char(c) {
+            continue;
+        }
+        // Control characters (no display width) become a space.
+        let c = if c.is_control() { ' ' } else { c };
+        match c.width() {
+            Some(0) => {
+                // A mark with nothing visible before it, or past the run
+                // limit, is dropped.
+                if line.is_empty() || zero_width_run >= MAX_ZERO_WIDTH_RUN {
+                    continue;
+                }
+                zero_width_run += 1;
+            }
+            Some(_) => zero_width_run = 0,
+            None => continue,
+        }
+        line.push(c);
+    }
+    line.trim().to_string()
 }
 
 /// Cut `text` to at most `max` terminal columns (by display width, so wide
-/// CJK/emoji characters count double), ending in `…` when cut.
+/// CJK/emoji characters count double) and at most `4 * max` characters (so
+/// zero-width characters cannot make it unbounded), ending in `…` when cut.
 fn truncate(text: &str, max: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    if text.width() <= max {
-        return text.to_string();
-    }
-    let budget = max.saturating_sub(1);
-    let mut cut = String::new();
+    use unicode_width::UnicodeWidthChar;
+    let char_limit = max.saturating_mul(4).max(1);
+    let mut chars = text.chars();
+    let mut out = String::new();
+    // `out` length (bytes) at the last point where it still fit `max - 1`
+    // columns, i.e. where an ellipsis can be appended.
+    let mut fits_with_ellipsis = 0;
     let mut used = 0;
-    for c in text.chars() {
+    let mut count = 0;
+    let mut cut = false;
+    for c in chars.by_ref() {
         let w = c.width().unwrap_or(0);
-        if used + w > budget {
+        if used + w > max || count == char_limit {
+            cut = true;
             break;
         }
         used += w;
-        cut.push(c);
+        count += 1;
+        out.push(c);
+        if used < max {
+            fits_with_ellipsis = out.len();
+        }
     }
-    cut.push('…');
-    cut
+    if !cut {
+        return out;
+    }
+    out.truncate(fits_with_ellipsis);
+    out.push('…');
+    out
 }
 
 fn status_glyph(status: &AgentStatus) -> (&'static str, Color) {
@@ -381,7 +426,11 @@ fn activity_text(entry: &AgentEntry) -> String {
     match &entry.status {
         AgentStatus::Running => entry.activity.to_string(),
         AgentStatus::Waiting => AgentActivity::WaitingForInput.to_string(),
-        other => other.to_string(),
+        // Only the (bounded) first line of a possibly huge error is used.
+        AgentStatus::Failed(reason) if !reason.is_empty() => {
+            format!("failed: {}", one_line(reason))
+        }
+        other => other.label().to_string(),
     }
 }
 
@@ -1092,6 +1141,41 @@ mod tests {
         assert!(!is_format_char('a') && !is_format_char('é') && !is_format_char('漢'));
         // Wide characters are cut by display width.
         assert_eq!(truncate("漢字漢字", 5), "漢字…");
+    }
+
+    /// A megabyte of combining marks as an agent name renders a bounded row,
+    /// fast: the scan, the zero-width run and the cut are all capped.
+    #[test]
+    fn huge_zero_width_names_render_a_bounded_row() {
+        use unicode_width::UnicodeWidthStr;
+        let mut name = String::from("x");
+        name.push_str(&"\u{0301}".repeat(500_000)); // ~1 MB of U+0301
+        name.push_str("tail");
+        assert!(name.len() > 1_000_000);
+
+        let started = std::time::Instant::now();
+        let clean = one_line(&name);
+        assert_eq!(clean, "x\u{0301}\u{0301}", "run cut after 2 marks; tail beyond the scan cap");
+        assert!(clean.chars().count() <= MAX_SCAN_CHARS);
+
+        let r = registry();
+        r.register_at(AgentSpec::new("z", name, AgentKind::Sync), CostTracker::new(), t0());
+        let state = AgentsPanelState::with_registry(r);
+        let lines = render_rows(&state, t0() + Duration::seconds(1), 100);
+        assert!(lines[0].chars().count() < 120, "bounded row: {} chars", lines[0].chars().count());
+        assert!(lines[0].width() <= 100);
+        assert!(lines[0].starts_with(" ● x"));
+        // Generous bound (debug build, shared CI box): unbounded work on 1 MB
+        // per frame would be far slower than this.
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+
+        // truncate's own caps: zero-width input stops at 4 * max chars.
+        let marks = "\u{0301}".repeat(10_000);
+        let cut = truncate(&marks, 10);
+        assert!(cut.chars().count() <= 41, "{}", cut.chars().count());
+        assert!(cut.ends_with('…'));
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("abcd", 4), "abcd");
     }
 
     #[test]
