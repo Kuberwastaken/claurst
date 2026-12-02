@@ -2868,6 +2868,9 @@ impl App {
     /// Otherwise the text goes through the normal `prompt_input.paste()` path
     /// which applies the multi-line summary placeholder for large pastes.
     pub fn handle_paste_data(&mut self, data: String) {
+        // Pasted text goes to the prompt: a focused agent panel lets go so
+        // the next Enter submits it instead of opening an agent.
+        self.agents_panel.blur();
         if self.session_browser.visible
             && self.session_browser.mode == crate::session_browser::SessionBrowserMode::Search
         {

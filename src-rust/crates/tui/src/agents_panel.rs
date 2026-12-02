@@ -486,8 +486,18 @@ impl App {
                 );
                 true
             }
-            KeyCode::Char(_) => {
-                // Typing goes back to the prompt, keystroke included.
+            KeyCode::Char(_)
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Tab
+            | KeyCode::BackTab => {
+                // Typing or editing goes back to the prompt, keystroke
+                // included, so Enter afterwards submits instead of opening
+                // an agent.
                 self.agents_panel.blur();
                 false
             }
@@ -500,6 +510,11 @@ impl App {
     pub fn tick_agents_panel(&mut self) {
         let now = Utc::now();
         self.agents_panel.tick(now);
+        // A dialog opened over a focused panel takes the keyboard; the
+        // panel does not grab it back when the dialog closes.
+        if self.agents_panel.focused && self.any_modal_open() {
+            self.agents_panel.blur();
+        }
         if self.agents_menu.visible {
             self.agents_menu.active_agents = active_agent_infos(&self.agents_panel.rows(now));
         }
@@ -842,6 +857,42 @@ mod tests {
         let end = t0() + Duration::seconds(70);
         state.tick(end);
         assert_eq!(state.selected_id(), Some("d"));
+    }
+
+    #[test]
+    fn editing_keys_paste_and_dialogs_release_the_panel() {
+        let r = registry();
+        let mut app = app_with(r.clone());
+        add(&r, "a", AgentKind::Background, None, Utc::now());
+        for code in [
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Tab,
+        ] {
+            app.handle_key_event(key(KeyCode::Down));
+            assert!(app.agents_panel.focused);
+            app.handle_key_event(key(code));
+            assert!(!app.agents_panel.focused, "{code:?} returns to the prompt");
+            app.set_prompt_text(String::new());
+        }
+
+        app.handle_key_event(key(KeyCode::Down));
+        app.handle_paste_data("pasted text".to_string());
+        assert!(!app.agents_panel.focused, "paste returns to the prompt");
+        assert!(app.prompt_input.text.contains("pasted text"));
+        app.set_prompt_text(String::new());
+
+        app.handle_key_event(key(KeyCode::Down));
+        app.agents_menu.visible = true;
+        app.tick_agents_panel();
+        assert!(!app.agents_panel.focused, "a dialog takes the keyboard");
+        app.agents_menu.visible = false;
+        app.tick_agents_panel();
+        assert!(!app.agents_panel.focused, "and the panel does not grab it back");
     }
 
     #[test]
