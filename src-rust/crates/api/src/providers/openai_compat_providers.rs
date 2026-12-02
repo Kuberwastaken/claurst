@@ -148,6 +148,13 @@ pub fn custom_openai_with_url(base_url: impl Into<String>) -> OpenAiCompatProvid
         "Custom OpenAI-Compatible",
         base_url.into(),
     )
+    // Ask for the final usage chunk so token counts and cost (session
+    // footer, per-agent usage) are not stuck at zero. OpenAI-compatible
+    // servers (vLLM, SGLang, llama.cpp, Ollama, LM Studio) accept it.
+    .with_quirks(ProviderQuirks {
+        include_usage_in_stream: true,
+        ..Default::default()
+    })
     .with_api_key(key)
 }
 
@@ -621,6 +628,12 @@ pub fn neuralwatt() -> OpenAiCompatProvider {
 mod tests {
     use super::*;
     use crate::provider::LlmProvider;
+
+    #[test]
+    fn custom_openai_requests_stream_usage() {
+        let provider = custom_openai_with_url("http://127.0.0.1:8000/v1");
+        assert!(provider.requests_stream_usage());
+    }
 
     #[test]
     fn alibaba_resolves_to_qwen_backend() {
