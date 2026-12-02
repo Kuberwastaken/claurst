@@ -137,6 +137,20 @@ fn resolve_subagent_model(params: &AgentInput, ctx: &ToolContext) -> String {
     }
 }
 
+/// A sub-agent's turn cap: the model's explicit `max_turns` > the managed
+/// config's `executor_max_turns` > the default, unlimited (a sub-agent ends
+/// when its task is done or it is stopped, like the main session).
+fn resolve_subagent_max_turns(
+    explicit: Option<u32>,
+    managed: Option<&claurst_core::config::ManagedAgentConfig>,
+) -> u32 {
+    explicit.unwrap_or_else(|| {
+        managed
+            .map(|c| c.executor_max_turns)
+            .unwrap_or(claurst_core::constants::MAX_TURNS_DEFAULT)
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct AgentInput {
     /// Short description of the agent's task (used for logging).
@@ -149,7 +163,7 @@ struct AgentInput {
     /// Optional: system prompt override for the sub-agent.
     #[serde(default)]
     system_prompt: Option<String>,
-    /// Optional: max turns for the sub-agent (default 10).
+    /// Optional: max turns for the sub-agent (default: unlimited).
     #[serde(default)]
     max_turns: Option<u32>,
     /// Optional: model override for this sub-agent.
@@ -206,7 +220,7 @@ impl Tool for AgentTool {
                 },
                 "max_turns": {
                     "type": "number",
-                    "description": "Maximum number of turns for the sub-agent (default 10)"
+                    "description": "Maximum number of turns for the sub-agent (default: no limit)"
                 },
                 "model": {
                     "type": "string",
@@ -345,12 +359,8 @@ impl Tool for AgentTool {
             prompt
         });
 
-        // Resolve max_turns: explicit > managed config executor_max_turns > default.
-        let resolved_max_turns = params.max_turns.unwrap_or_else(|| {
-            ctx.managed_agent_config.as_ref()
-                .map(|c| c.executor_max_turns)
-                .unwrap_or(10)
-        });
+        let resolved_max_turns =
+            resolve_subagent_max_turns(params.max_turns, ctx.managed_agent_config.as_ref());
 
         // Resolve isolation: explicit param > managed config executor_isolation.
         let resolved_isolation = params.isolation.clone().or_else(|| {
@@ -882,7 +892,7 @@ pub(crate) async fn run_team_member(
     let query_config = crate::QueryConfig {
         model,
         max_tokens: claurst_core::constants::DEFAULT_MAX_TOKENS,
-        max_turns: max_turns.unwrap_or(10),
+        max_turns: max_turns.unwrap_or(claurst_core::constants::MAX_TURNS_DEFAULT),
         system_prompt: Some(system_prompt),
         working_directory: Some(ctx.working_dir.display().to_string()),
         output_style: ctx.config.effective_output_style(),
@@ -922,4 +932,35 @@ pub(crate) async fn run_team_member(
     )
     .await;
     format_outcome(&outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn managed(executor_max_turns: u32) -> claurst_core::config::ManagedAgentConfig {
+        claurst_core::config::ManagedAgentConfig {
+            enabled: true,
+            manager_model: "a/manager".to_string(),
+            executor_model: "a/executor".to_string(),
+            executor_max_turns,
+            max_concurrent_executors: 4,
+            budget_split: Default::default(),
+            total_budget_usd: None,
+            preset_name: None,
+            executor_isolation: false,
+        }
+    }
+
+    /// MAX TURNS (12/02): a sub-agent without an explicit cap is unlimited;
+    /// the model's explicit `max_turns` and the managed config's executor
+    /// cap are kept as given.
+    #[test]
+    fn subagent_turn_caps_default_to_unlimited() {
+        assert_eq!(resolve_subagent_max_turns(None, None), u32::MAX);
+        assert_eq!(resolve_subagent_max_turns(Some(7), None), 7);
+        assert_eq!(resolve_subagent_max_turns(Some(7), Some(&managed(3))), 7);
+        assert_eq!(resolve_subagent_max_turns(None, Some(&managed(3))), 3);
+        assert_eq!(resolve_subagent_max_turns(None, Some(&managed(u32::MAX))), u32::MAX);
+    }
 }

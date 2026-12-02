@@ -85,7 +85,8 @@ struct Cli {
     #[arg(long = "resume", num_args(0..=1), default_missing_value("__last__"))]
     resume: Option<String>,
 
-    /// Maximum number of agentic turns; reaching it ends a headless run with exit code 2
+    /// Maximum number of agentic turns (default 4294967295 = unlimited); reaching a
+    /// finite cap ends a headless run with exit code 2
     #[arg(long = "max-turns", default_value_t = claurst_core::constants::MAX_TURNS_DEFAULT)]
     max_turns: u32,
 

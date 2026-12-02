@@ -3423,9 +3423,39 @@ pub mod constants {
     pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
     pub const MAX_TOKENS_HARD_LIMIT: u32 = 65_536;
     pub const DEFAULT_COMPACT_THRESHOLD: f32 = 0.9;
-    /// Default turn cap (`--max-turns`). High enough that real agentic tasks
-    /// finish; it guards against runaway loops, not normal work (#473).
-    pub const MAX_TURNS_DEFAULT: u32 = 100;
+    /// A turn cap of this value means "no limit": the loop never stops on
+    /// its turn count and its counter saturates instead of wrapping.
+    pub const UNLIMITED_TURNS: u32 = u32::MAX;
+    /// Default turn cap (`--max-turns`, sub-agents without an explicit cap):
+    /// unlimited. A run ends when the model ends its turn, the user stops it
+    /// or a budget is reached, not after a fixed number of turns.
+    pub const MAX_TURNS_DEFAULT: u32 = UNLIMITED_TURNS;
+
+    /// `true` when `max_turns` means "no limit" ([`UNLIMITED_TURNS`]).
+    pub fn turns_unlimited(max_turns: u32) -> bool {
+        max_turns == UNLIMITED_TURNS
+    }
+
+    /// `true` once `turn` (1-based, the turn about to run) is past the cap
+    /// `max_turns`. Never true for an unlimited cap.
+    pub fn turn_cap_reached(turn: u32, max_turns: u32) -> bool {
+        !turns_unlimited(max_turns) && turn > max_turns
+    }
+
+    /// The next turn number: saturates at `u32::MAX`, so a run that never
+    /// stops can never overflow, wrap to 0 or panic.
+    pub fn next_turn(turn: u32) -> u32 {
+        turn.saturating_add(1)
+    }
+
+    /// A turn cap for display: the number, or "unlimited".
+    pub fn format_turn_cap(max_turns: u32) -> String {
+        if turns_unlimited(max_turns) {
+            "unlimited".to_string()
+        } else {
+            max_turns.to_string()
+        }
+    }
     pub const MAX_TOOL_ERRORS: u32 = 3;
 
     // API endpoints & headers
@@ -7850,6 +7880,32 @@ mod tests {
         // The session's own usage is still priced at the session's rate.
         session.add_usage(1_000_000, 0, 0, 0);
         assert!(close(session.total_cost_usd(), 7.80 + 15.0));
+    }
+
+    /// MAX TURNS (12/02): the default cap is u32::MAX, which means no limit;
+    /// the counter saturates; finite caps work as before.
+    #[test]
+    fn unlimited_turns_never_hit_the_cap_and_the_counter_saturates() {
+        use constants::*;
+        assert_eq!(MAX_TURNS_DEFAULT, u32::MAX);
+        assert_eq!(UNLIMITED_TURNS, 4_294_967_295);
+        assert!(turns_unlimited(MAX_TURNS_DEFAULT));
+        // Unlimited: never reached, not even at the last turn number.
+        for turn in [1, 100, 101, 1_000, 1_000_000_000, u32::MAX - 1, u32::MAX] {
+            assert!(!turn_cap_reached(turn, UNLIMITED_TURNS), "turn {turn}");
+        }
+        // The counter saturates instead of wrapping or panicking.
+        assert_eq!(next_turn(u32::MAX - 1), u32::MAX);
+        assert_eq!(next_turn(u32::MAX), u32::MAX);
+        assert_eq!(next_turn(0), 1);
+        // Finite caps are unchanged: turn N+1 is past a cap of N.
+        assert!(!turn_cap_reached(100, 100));
+        assert!(turn_cap_reached(101, 100));
+        assert!(turn_cap_reached(2, 1));
+        assert!(!turn_cap_reached(u32::MAX - 1, u32::MAX - 1));
+        assert!(turn_cap_reached(u32::MAX, u32::MAX - 1), "the largest finite cap still fires");
+        assert_eq!(format_turn_cap(UNLIMITED_TURNS), "unlimited");
+        assert_eq!(format_turn_cap(25), "25");
     }
 
     #[test]

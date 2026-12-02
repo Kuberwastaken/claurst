@@ -110,8 +110,7 @@ pub struct QueryConfig {
     pub max_turns: u32,
     /// Session-local turn-cap override (e.g. from `/turns`). When set it
     /// takes precedence over BOTH the agent definition and `max_turns`.
-    /// Always a finite cap; `/turns off` maps to a high ceiling, not to
-    /// "unlimited".
+    /// `/turns off` sets it to `UNLIMITED_TURNS` (`u32::MAX`): no cap.
     pub max_turns_override: Option<u32>,
     /// Whether the max-steps graceful degradation summary turn is enabled.
     /// When `false`, exceeding `max_turns` returns cold (last assistant
@@ -679,7 +678,9 @@ pub async fn run_query_loop(
     };
 
     loop {
-        turn += 1;
+        // Saturating: an unlimited run (`UNLIMITED_TURNS`) can never
+        // overflow, wrap or panic, however long it runs.
+        turn = claurst_core::constants::next_turn(turn);
         tool_ctx
             .current_turn
             .store(turn as usize, std::sync::atomic::Ordering::Relaxed);
@@ -690,7 +691,8 @@ pub async fn run_query_loop(
         // `degradation_done` is the anti-recursion guard: the summary turn is
         // dispatched exactly once, and re-exceeding the cap afterwards returns
         // cold. Applies to both goal and non-goal runs.
-        let degradation_turn = if turn > effective_max_turns {
+        // An unlimited cap (`u32::MAX`) never ends the run on its turn count.
+        let degradation_turn = if claurst_core::constants::turn_cap_reached(turn, effective_max_turns) {
             if !degradation_done {
                 if let Some(ref tx) = event_tx {
                     let _ = tx.send(QueryEvent::MaxTurnsReached {
@@ -4256,6 +4258,89 @@ mod tests {
                 .any(|m| m.get_all_text().contains("maximum number of steps")),
             "the tool-less summary prompt must be injected into the history"
         );
+    }
+
+    /// MAX TURNS (12/02): with the default cap (`u32::MAX`, unlimited) a run
+    /// that keeps calling tools is never stopped on its turn count: well
+    /// past the old 100-turn default it is still running with tools on
+    /// every request, no `MaxTurnsReached` was sent and no summary turn
+    /// was injected; it ends only when it is cancelled. The session
+    /// override set by `/turns off` behaves the same.
+    // Multi-threaded: the mock provider and tools answer at once, so on a
+    // single-threaded runtime the loop would never yield to the stopper.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_unlimited_default_cap_never_stops_a_run() {
+        for override_cap in [None, Some(claurst_core::constants::UNLIMITED_TURNS)] {
+            let recorded = Arc::new(StdMutex::new(Vec::new()));
+            let provider = Arc::new(RecordingProvider {
+                id: claurst_core::provider_id::ProviderId::new("mockprov"),
+                tools_empty_per_request: recorded.clone(),
+                systems_per_request: Arc::new(StdMutex::new(Vec::new())),
+                always_end_turn: false,
+            });
+            let mut registry = claurst_api::ProviderRegistry::new();
+            registry.register(provider);
+            let client = claurst_api::AnthropicClient::new(claurst_api::client::ClientConfig {
+                api_key: "test-key".to_string(),
+                ..Default::default()
+            })
+            .expect("build test client");
+            let mut ctx = deny_all_context();
+            ctx.session_id = "unlimited-test".to_string();
+            ctx.config.provider = Some("mockprov".to_string());
+            let mut config = make_config(None, None);
+            assert_eq!(QueryConfig::default().max_turns, u32::MAX, "unlimited by default");
+            config.model = "mock-model".to_string();
+            config.max_turns = QueryConfig::default().max_turns;
+            config.max_turns_override = override_cap;
+            config.provider_registry = Some(Arc::new(registry));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let stopper = {
+                let cancel = cancel.clone();
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    while recorded.lock().unwrap().len() < 130 {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                    cancel.cancel();
+                })
+            };
+            let tools = noop_tools();
+            let mut messages = vec![Message::user("start")];
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                run_query_loop(
+                    &client,
+                    &mut messages,
+                    &tools,
+                    &ctx,
+                    &config,
+                    claurst_core::cost::CostTracker::new(),
+                    Some(tx),
+                    cancel,
+                    None,
+                ),
+            )
+            .await
+            .expect("loop must not hang");
+            stopper.await.unwrap();
+            assert!(matches!(outcome, QueryOutcome::Cancelled), "{outcome:?}");
+            let recorded = recorded.lock().unwrap().clone();
+            assert!(recorded.len() >= 130, "ran past 100 turns: {}", recorded.len());
+            assert!(recorded.iter().all(|empty| !empty), "every request still had tools (no summary turn)");
+            let mut max_turns_events = 0;
+            while let Ok(event) = rx.try_recv() {
+                if matches!(event, QueryEvent::MaxTurnsReached { .. }) {
+                    max_turns_events += 1;
+                }
+            }
+            assert_eq!(max_turns_events, 0, "MaxTurnsReached never fires for an unlimited cap");
+            assert!(
+                !messages.iter().any(|m| m.get_all_text().contains("maximum number of steps")),
+                "no summary request was injected"
+            );
+        }
     }
 
     /// (c-1) Turn-cap precedence (PR #398 review): the session override set

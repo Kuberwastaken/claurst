@@ -63,7 +63,7 @@ pub(super) const PROMPT_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("stats", "Open token and cost stats"),
     ("survey", "Open session feedback survey"),
     ("theme", "Open the theme picker"),
-    ("turns", "Set the max turn limit for this session, e.g. /turns 25, or /turns off for a 1000-turn ceiling"),
+    ("turns", "Set the max turn limit for this session, e.g. /turns 25, or /turns off for no limit (the default)"),
     ("ultrareview", "Run an exhaustive multi-dimensional code review"),
     ("update", "Check for updates and upgrade to the latest version"),
     ("upgrade", "Check for updates and upgrade to the latest version"),
@@ -101,9 +101,9 @@ pub(super) fn help_overlay_entries() -> Vec<HelpEntry> {
         .collect()
 }
 
-/// Turn cap applied by `/turns off`. Deliberately finite so a runaway loop
-/// still terminates (and still gets its degradation summary turn).
-const TURNS_OFF_CEILING: u32 = 1000;
+/// Turn cap applied by `/turns off`: no limit (`u32::MAX` means unlimited;
+/// the loop's counter saturates, so a run can go on indefinitely).
+const TURNS_OFF_CEILING: u32 = claurst_core::constants::UNLIMITED_TURNS;
 
 impl App {
     /// Handle `/yolo [on|off]`. Toggles YOLO mode (bypass all permission
@@ -225,23 +225,28 @@ impl App {
             let args = args.trim();
             if args.is_empty() {
                 let msg = match self.max_turns_override {
-                    Some(TURNS_OFF_CEILING) => format!(
-                        "Max turns: off (ceiling of {} turns) for this session.",
-                        TURNS_OFF_CEILING
-                    ),
+                    Some(TURNS_OFF_CEILING) => {
+                        "Max turns: unlimited for this session.".to_string()
+                    }
                     Some(n) => format!("Max turns: {} (session override).", n),
-                    None => "Max turns: using config/agent default.".to_string(),
+                    None => format!(
+                        "Max turns: using config/agent default (built-in default: {}).",
+                        claurst_core::constants::format_turn_cap(
+                            claurst_core::constants::MAX_TURNS_DEFAULT
+                        )
+                    ),
                 };
                 self.status_message = Some(msg);
-            } else if args == "off" || args == "disable" {
+            } else if matches!(args, "off" | "disable" | "unlimited" | "none") {
                 self.max_turns_override = Some(TURNS_OFF_CEILING);
-                self.status_message = Some(format!(
-                    "Max turns off (ceiling of {} turns) for this session.",
-                    TURNS_OFF_CEILING
-                ));
+                self.status_message =
+                    Some("Max turns off: unlimited for this session.".to_string());
             } else if let Some(n) = args.parse::<u32>().ok().filter(|&n| n > 0) {
                 self.max_turns_override = Some(n);
-                self.status_message = Some(format!("Max turns set to {} for this session.", n));
+                self.status_message = Some(format!(
+                    "Max turns set to {} for this session.",
+                    claurst_core::constants::format_turn_cap(n)
+                ));
             } else {
                 self.status_message = Some(
                     "Usage: /turns <positive number> | off | (blank to show current).".to_string(),

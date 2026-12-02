@@ -40,7 +40,7 @@ use uuid::Uuid;
 ///   prompt      — full task prompt
 ///   tools       — optional allowlist of tool names; None means all tools
 ///   system      — optional system prompt override
-///   max_turns   — max agent turns (default 10 when None)
+///   max_turns   — max agent turns (None: no limit)
 ///   ctx         — parent tool context (cloned in for the sub-agent)
 ///   identity    — the member's id, name and team, for the agent registry
 ///
@@ -452,7 +452,9 @@ impl Tool for TeamCreateTool {
                             agent_task,
                             tools,
                             Some(system_prompt),
-                            Some(10),
+                            // No turn cap: a member runs until its task is
+                            // done (or it is stopped / its team deleted).
+                            None,
                             ctx_inner,
                             identity,
                         ) => out,
