@@ -6646,6 +6646,25 @@ pub mod tasks {
         }
     }
 
+    /// A task's listing fields without its output
+    /// ([`TaskRegistry::summaries`]).
+    #[derive(Debug, Clone)]
+    pub struct TaskSummary {
+        pub id: String,
+        pub name: String,
+        pub status: TaskStatus,
+        pub started_at: DateTime<Utc>,
+        pub completed_at: Option<DateTime<Utc>>,
+        /// The last non-blank output line, if any.
+        pub last_output_line: Option<String>,
+    }
+
+    impl TaskSummary {
+        pub fn is_running(&self) -> bool {
+            matches!(self.status, TaskStatus::Running)
+        }
+    }
+
     /// A single background task tracked by the registry.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct BackgroundTask {
@@ -6808,6 +6827,33 @@ pub mod tasks {
             self.tasks.get(id).map(|e| e.clone())
         }
 
+        /// The listing fields of all tasks (no output copied), ordered by
+        /// `started_at` ascending: what a list view needs each frame.
+        pub fn summaries(&self) -> Vec<TaskSummary> {
+            let mut tasks: Vec<TaskSummary> = self
+                .tasks
+                .iter()
+                .map(|e| {
+                    let t = e.value();
+                    TaskSummary {
+                        id: t.id.clone(),
+                        name: t.name.clone(),
+                        status: t.status.clone(),
+                        started_at: t.started_at,
+                        completed_at: t.completed_at,
+                        last_output_line: t
+                            .output
+                            .iter()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .cloned(),
+                    }
+                })
+                .collect();
+            tasks.sort_by_key(|t| t.started_at);
+            tasks
+        }
+
         /// Return a snapshot of all tasks, ordered by `started_at` ascending.
         pub fn list(&self) -> Vec<BackgroundTask> {
             let mut tasks: Vec<BackgroundTask> =
@@ -6918,6 +6964,27 @@ pub mod tasks {
             registry.set_output_file(&id, std::path::PathBuf::from("/spill/x.txt"), false);
             let rendered = registry.get(&id).unwrap().render_output();
             assert!(rendered.ends_with("line 99999\n\nFull output: /spill/x.txt"));
+        }
+
+        /// Residual pass FW-8: summaries carry the listing fields and the
+        /// last output line, in start order, without the output.
+        #[test]
+        fn summaries_list_tasks_without_their_output() {
+            let registry = TaskRegistry::new();
+            let a = registry.register(BackgroundTask::new("first command"));
+            let b = registry.register(BackgroundTask::new("second command"));
+            registry.append_output(&a, "line one");
+            registry.append_output(&a, "last line");
+            registry.append_output(&a, "   ");
+            registry.complete(&b);
+            let rows = registry.summaries();
+            assert_eq!(rows.len(), 2);
+            let first = rows.iter().find(|t| t.id == a).unwrap();
+            assert_eq!(first.last_output_line.as_deref(), Some("last line"));
+            assert!(first.is_running());
+            let second = rows.iter().find(|t| t.id == b).unwrap();
+            assert!(!second.is_running() && second.last_output_line.is_none());
+            assert!(rows[0].started_at <= rows[1].started_at);
         }
 
         #[test]

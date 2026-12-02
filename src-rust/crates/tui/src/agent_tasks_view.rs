@@ -78,14 +78,16 @@ pub struct ShellTaskRow {
 /// Background shell tasks of the task registry that are not agents (those
 /// have their own rows): running first, then the most recent; at most 20.
 pub fn shell_task_rows(registry: &AgentRegistry) -> Vec<ShellTaskRow> {
+    // Summaries only: the tasks' output is never copied (the list is
+    // drawn every frame while open).
     let mut rows: Vec<ShellTaskRow> = claurst_core::tasks::global_registry()
-        .list()
+        .summaries()
         .into_iter()
         .filter(|t| !t.name.starts_with("subagent:") && registry.get_known(&t.id).is_none())
         .map(|t| ShellTaskRow {
             running: t.is_running(),
             status: t.status.to_string(),
-            last_line: t.output.iter().rev().find(|l| !l.trim().is_empty()).cloned(),
+            last_line: t.last_output_line,
             id: t.id,
             name: t.name,
             started_at: t.started_at,
