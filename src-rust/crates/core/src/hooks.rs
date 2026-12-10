@@ -15,7 +15,9 @@
 //!   other events it is only logged.
 //! - exit 2: deny, with stderr as the reason.
 //! - any other exit status, a spawn failure or a timeout: a non-blocking
-//!   error that is logged and otherwise ignored.
+//!   error that is logged and otherwise ignored — unless the hook sets
+//!   `"onError": "deny"`, which turns the failure into a deny decision
+//!   carrying the failure as its reason (#541).
 //!
 //! The hooks selected for an event run one at a time in configuration order:
 //! settings hooks first, then plugin hooks. Their results merge into one
@@ -25,7 +27,7 @@
 //! (default [`DEFAULT_HOOK_TIMEOUT_SECS`]) is killed, together with its
 //! process group on Unix.
 
-use crate::config::{HookCommand, HookEvent, HookMap};
+use crate::config::{HookCommand, HookEvent, HookMap, HookOnError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -436,6 +438,20 @@ pub fn notify(hooks: &HookMap, session_id: &str, cwd: &Path, message: &str) {
     });
 }
 
+/// The verdict for a hook that could not produce one: `"onError": "deny"`
+/// turns the failure into a deny decision whose reason describes it (#541);
+/// otherwise the failure stays non-blocking, as hook failures always were.
+fn hook_failure_verdict(hook: &HookCommand, reason: String) -> HookVerdict {
+    match hook.on_error {
+        Some(HookOnError::Deny) => HookVerdict {
+            decision: Some(HookDecision::Deny),
+            reason: Some(reason),
+            ..Default::default()
+        },
+        _ => HookVerdict::default(),
+    }
+}
+
 /// Run one hook command with `input` on stdin and interpret its result.
 async fn run_command(hook: &HookCommand, event: HookEvent, input: &[u8], cwd: &Path) -> HookVerdict {
     use tokio::io::AsyncWriteExt;
@@ -463,8 +479,8 @@ async fn run_command(hook: &HookCommand, event: HookEvent, input: &[u8], cwd: &P
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
-            warn!(command = %hook.command, error = %e, "Failed to spawn hook");
-            return HookVerdict::default();
+            warn!(command = %hook.command, error = %e, on_error = ?hook.on_error, "Failed to spawn hook");
+            return hook_failure_verdict(hook, format!("hook failed to start: {e}"));
         }
     };
     let stdin = child.stdin.take();
@@ -492,8 +508,8 @@ async fn run_command(hook: &HookCommand, event: HookEvent, input: &[u8], cwd: &P
     let (stdout, stderr, status) = match finished {
         Ok((stdout, stderr, Ok(status))) => (stdout, stderr, status),
         Ok((_, _, Err(e))) => {
-            warn!(command = %hook.command, error = %e, "Hook wait failed");
-            return HookVerdict::default();
+            warn!(command = %hook.command, error = %e, on_error = ?hook.on_error, "Hook wait failed");
+            return hook_failure_verdict(hook, format!("hook could not be waited on: {e}"));
         }
         Err(_) => {
             kill_tree(&mut child);
@@ -502,9 +518,13 @@ async fn run_command(hook: &HookCommand, event: HookEvent, input: &[u8], cwd: &P
                 command = %hook.command,
                 event = event.as_str(),
                 timeout_secs = timeout.as_secs(),
+                on_error = ?hook.on_error,
                 "Hook timed out and was killed"
             );
-            return HookVerdict::default();
+            return hook_failure_verdict(
+                hook,
+                format!("hook timed out after {}s and was killed", timeout.as_secs()),
+            );
         }
     };
 
@@ -521,14 +541,29 @@ async fn run_command(hook: &HookCommand, event: HookEvent, input: &[u8], cwd: &P
             ..Default::default()
         },
         code => {
+            // `code` is `None` when the hook was killed by a signal.
+            let trimmed = stderr.trim();
+            // The reason reaches tool results and logs, so keep it readable:
+            // stderr is already capped at 1 MiB, clip it further here.
+            let detail: String = trimmed.chars().take(500).collect();
+            let outcome = match code {
+                Some(code) => format!("exited with code {code}"),
+                None => "was killed by a signal".to_string(),
+            };
+            let reason = if detail.is_empty() {
+                format!("hook {outcome}")
+            } else {
+                format!("hook {outcome}: {detail}")
+            };
             warn!(
                 command = %hook.command,
                 event = event.as_str(),
                 exit_code = ?code,
-                stderr = %stderr.trim(),
-                "Hook failed (non-blocking)"
+                stderr = %trimmed,
+                blocking = hook.on_error == Some(HookOnError::Deny),
+                "Hook failed"
             );
-            HookVerdict::default()
+            hook_failure_verdict(hook, reason)
         }
     }
 }
@@ -560,11 +595,17 @@ fn kill_tree(child: &mut tokio::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{parse_hook_map, HookMatcher, HookType};
+    use crate::config::{parse_hook_map, HookMatcher, HookOnError, HookType};
     use serde_json::json;
 
     fn command(command: &str) -> HookCommand {
-        HookCommand { kind: HookType::Command, command: command.to_string(), timeout: None, plugin: None }
+        HookCommand {
+            kind: HookType::Command,
+            command: command.to_string(),
+            timeout: None,
+            on_error: None,
+            plugin: None,
+        }
     }
 
     fn hooks_for(event: HookEvent, matcher: Option<&str>, commands: Vec<HookCommand>) -> HookMap {
@@ -725,6 +766,29 @@ mod tests {
         assert_eq!(warnings.len(), 3, "{warnings:?}");
     }
 
+    /// #541: `onError` / `on_error` parses in both spellings; an unknown
+    /// value skips the whole entry with a warning, as any bad field does.
+    #[test]
+    fn on_error_parses_camel_and_snake_case() {
+        let (hooks, warnings) = parse_hook_map(&json!({
+            "PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "a", "onError": "deny"}]},
+                {"matcher": "Write", "hooks": [{"command": "b", "on_error": "deny"}]},
+                {"matcher": "Read", "hooks": [{"command": "c"}, {"command": "d", "onError": "ignore"}]},
+                {"matcher": "Edit", "hooks": [{"command": "e", "onError": "explode"}]}
+            ]
+        }));
+        let pre = &hooks[&HookEvent::PreToolUse];
+        assert_eq!(pre.len(), 3, "the invalid entry must be skipped, the rest kept");
+        let matcher = |name: &str| pre.iter().find(|g| g.matcher.as_deref() == Some(name)).unwrap();
+        assert_eq!(matcher("Bash").hooks[0].on_error, Some(HookOnError::Deny));
+        assert_eq!(matcher("Write").hooks[0].on_error, Some(HookOnError::Deny));
+        assert_eq!(matcher("Read").hooks[0].on_error, None, "absent stays unset");
+        assert_eq!(matcher("Read").hooks[1].on_error, Some(HookOnError::Ignore));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("hooks.PreToolUse"), "{warnings:?}");
+    }
+
     #[cfg(unix)]
     mod process {
         use super::*;
@@ -811,6 +875,61 @@ mod tests {
             let missing = hooks_for(HookEvent::UserPromptSubmit, None, vec![command("/nonexistent/hook-binary")]);
             let result = run(&missing, HookEventData::UserPromptSubmit { prompt: "p" }, dir.path()).await;
             assert_eq!(result, HookResult::default());
+        }
+
+        /// #541: with `"onError": "deny"` a hook that cannot produce a verdict —
+        /// a missing program (exit 127 from `sh -c`), any other unexpected exit
+        /// code or a timeout — becomes a deny decision carrying the failure as
+        /// its reason, instead of silently letting the call through.
+        #[tokio::test]
+        async fn on_error_deny_blocks_when_the_hook_fails_to_run() {
+            let dir = tempfile::tempdir().unwrap();
+            let input = json!({"command": "ls"});
+            let fail_closed = |mut hook: HookCommand| {
+                hook.on_error = Some(HookOnError::Deny);
+                hooks_for(HookEvent::PreToolUse, Some("Bash"), vec![hook])
+            };
+            let pre = |hooks: HookMap| {
+                let input = input.clone();
+                let cwd = dir.path().to_path_buf();
+                async move {
+                    run(&hooks, HookEventData::PreToolUse { tool_name: "Bash", tool_input: &input }, &cwd).await
+                }
+            };
+
+            // A missing binary: `sh -c` exits 127 and names it on stderr.
+            let missing = pre(fail_closed(command("/nonexistent/guard-hook"))).await;
+            assert!(missing.is_deny(), "a hook that cannot start must block");
+            assert!(
+                missing.reason_or_default().contains("exited with code 127"),
+                "{}",
+                missing.reason_or_default()
+            );
+            assert!(
+                missing.reason_or_default().contains("/nonexistent/guard-hook"),
+                "{}",
+                missing.reason_or_default()
+            );
+
+            // Any other unexpected exit code blocks too, with its stderr.
+            let failed = pre(fail_closed(command("echo boom >&2; exit 1"))).await;
+            assert!(failed.is_deny());
+            assert!(
+                failed.reason_or_default().contains("exited with code 1: boom"),
+                "{}",
+                failed.reason_or_default()
+            );
+
+            // So does a timeout.
+            let mut slow = command("sleep 30");
+            slow.timeout = Some(1);
+            let timed_out = pre(fail_closed(slow)).await;
+            assert!(timed_out.is_deny());
+            assert!(
+                timed_out.reason_or_default().contains("timed out after 1s"),
+                "{}",
+                timed_out.reason_or_default()
+            );
         }
 
         #[tokio::test]
