@@ -38,6 +38,8 @@ pub enum AgentStatus {
     WaitingForTool,
     Complete,
     Failed,
+    /// Cancelled before it finished.
+    Stopped,
 }
 
 impl AgentStatus {
@@ -48,6 +50,7 @@ impl AgentStatus {
             Self::WaitingForTool => "waiting",
             Self::Complete => "done",
             Self::Failed => "failed",
+            Self::Stopped => "stopped",
         }
     }
 
@@ -58,6 +61,7 @@ impl AgentStatus {
             Self::WaitingForTool => Color::Yellow,
             Self::Complete => Color::Cyan,
             Self::Failed => Color::Red,
+            Self::Stopped => Color::DarkGray,
         }
     }
 }

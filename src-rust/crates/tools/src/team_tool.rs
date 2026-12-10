@@ -40,8 +40,9 @@ use uuid::Uuid;
 ///   prompt      — full task prompt
 ///   tools       — optional allowlist of tool names; None means all tools
 ///   system      — optional system prompt override
-///   max_turns   — max agent turns (default 10 when None)
+///   max_turns   — max agent turns (None: no limit)
 ///   ctx         — parent tool context (cloned in for the sub-agent)
+///   identity    — the member's id, name and team, for the agent registry
 ///
 /// Returns the agent's final text output.
 pub type AgentRunFn = Arc<
@@ -52,10 +53,36 @@ pub type AgentRunFn = Arc<
             Option<String>,        // system prompt
             Option<u32>,           // max_turns
             Arc<ToolContext>,      // context
+            TeamAgentIdentity,     // registry identity
         ) -> Pin<Box<dyn Future<Output = String> + Send>>
         + Send
         + Sync,
 >;
+
+/// Who a team member is, so the runner can register it in the live agent
+/// registry under the same id the team config records.
+#[derive(Debug, Clone)]
+pub struct TeamAgentIdentity {
+    /// `agent-<index>@<team>`, as written to the team's config.json.
+    pub agent_id: String,
+    /// The member's name from the TeamCreate spec.
+    pub name: String,
+    /// The (disambiguated) team name.
+    pub team_id: String,
+    /// The member's TeamDelete token: cancelled when its team is deleted.
+    /// A member resumed later (the user messaged it) runs on a child of it,
+    /// so deleting the team still stops it.
+    pub team_cancel: CancellationToken,
+}
+
+/// Identities compare by who the member is, not by its token.
+impl PartialEq for TeamAgentIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.agent_id == other.agent_id && self.name == other.name && self.team_id == other.team_id
+    }
+}
+
+impl Eq for TeamAgentIdentity {}
 
 static AGENT_RUNNER: OnceCell<AgentRunFn> = OnceCell::new();
 
@@ -80,9 +107,10 @@ async fn run_agent(
     system: Option<String>,
     max_turns: Option<u32>,
     ctx: Arc<ToolContext>,
+    identity: TeamAgentIdentity,
 ) -> String {
     if let Some(runner) = AGENT_RUNNER.get() {
-        runner(description, prompt, tools, system, max_turns, ctx).await
+        runner(description, prompt, tools, system, max_turns, ctx, identity).await
     } else {
         "[No agent runner registered — cc-query not initialised]".to_string()
     }
@@ -397,13 +425,23 @@ impl Tool for TeamCreateTool {
 
                 let system_prompt = format!(
                     "You are agent '{name}' on team '{team}'.  Your role: {role}.\n\
-                     Work on the assigned task thoroughly and return your complete findings.",
+                     Work on the assigned task thoroughly and return your complete findings.\n\
+                     The team shares a task list: TaskList shows your team's tasks (and shared \
+                     ones); claim one with TaskUpdate status=in_progress (you become its owner) and \
+                     set status=completed when it is done. A task blocked by unfinished tasks \
+                     cannot be claimed yet.",
                     name = agent_name,
                     team = team_name_inner,
                     role = role,
                 );
 
                 let description = format!("{}/{}", team_name_inner, agent_name);
+                let identity = TeamAgentIdentity {
+                    agent_id: format!("agent-{}@{}", i, team_name_inner),
+                    name: agent_name.clone(),
+                    team_id: team_name_inner.clone(),
+                    team_cancel: cancel.clone(),
+                };
 
                 async move {
                     // Honour cancellation: return early if the team was deleted
@@ -418,8 +456,11 @@ impl Tool for TeamCreateTool {
                             agent_task,
                             tools,
                             Some(system_prompt),
-                            Some(10),
+                            // No turn cap: a member runs until its task is
+                            // done (or it is stopped / its team deleted).
+                            None,
                             ctx_inner,
+                            identity,
                         ) => out,
                         _ = cancel.cancelled() => "[Agent cancelled by TeamDelete]".to_string(),
                     };
