@@ -9,6 +9,8 @@ on:
       - 'docs/**'
       - 'public/**'
       - 'session/**'
+      - 'favicon.ico'
+      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:
@@ -32,6 +34,29 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # dates for the sitemap
+
+      # Files search engines ask for (favicon.ico is committed), and one small page per doc section so old
+      # /docs/<section> links land on /docs/#<section> instead of a 404.
+      - name: Add search engine files
+        run: |
+          base=https://claurst.kuber.studio
+          printf 'User-agent: *\nAllow: /\n\nSitemap: %s/sitemap.xml\n' "$base" > robots.txt
+          {
+            echo '<?xml version="1.0" encoding="UTF-8"?>'
+            echo '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            for u in / /docs/; do
+              echo "  <url><loc>$base$u</loc><lastmod>$(git log -1 --format=%cs -- "${u#/}index.html")</lastmod></url>"
+            done
+            echo '</urlset>'
+          } > sitemap.xml
+          for f in docs/*.md; do
+            id=$(basename "$f" .md)
+            [ "$id" = index ] && continue
+            mkdir -p "docs/$id"
+            printf '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Claurst docs: %s</title><link rel="canonical" href="%s/docs/"><meta http-equiv="refresh" content="0; url=/docs/#%s"></head><body><a href="/docs/#%s">Claurst docs: %s</a></body></html>\n' "$id" "$base" "$id" "$id" "$id" > "docs/$id/index.html"
+          done
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
