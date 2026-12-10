@@ -48,6 +48,7 @@ Each event maps to a list of **matcher groups**. A group has an optional `matche
 | `hooks[].type` | `"command"`, the only hook type. May be omitted. |
 | `hooks[].command` | Shell command. Run with `sh -c` (`cmd /C` on Windows) in the session's working directory. |
 | `hooks[].timeout` | Seconds before the hook is killed. Default `60`; `0` also means the default. |
+| `hooks[].onError` | What a hook that cannot run means for the event: `"ignore"` (the default) logs the failure and lets the event continue; `"deny"` turns a failed start, a timeout or an exit code other than 0/2 into a `deny` decision whose reason describes the failure, so for example a `PreToolUse` guard blocks the call instead of silently passing it ([fail closed](#failing-closed-onerror-deny)). Also accepted as `on_error`. Claurst-specific. |
 
 The same map is also read from `config.hooks` (the nested `config` block); hooks from there run before the top-level ones.
 
@@ -168,9 +169,24 @@ Environment variables set for every hook: `CLAUDE_PROJECT_DIR` (the session's wo
 |---|---|
 | `0` | Success. stdout is parsed as described below. |
 | `2` | Block: a `deny` decision with stderr as the reason. What blocking means depends on the event (table above). |
-| anything else | Non-blocking error: logged, otherwise ignored. |
+| anything else | Non-blocking error: logged, otherwise ignored — unless the hook sets `"onError": "deny"` (below). |
 
-A hook that cannot be started, or that is still running when its timeout expires, is also a non-blocking error. A timed-out hook is killed, together with every process it started (its process group, on Unix); a hook counts as running until its stdout and stderr close, so a background process that keeps them open is killed too. Only the first 1 MiB of stdout and of stderr is kept.
+A hook that cannot be started, or that is still running when its timeout expires, is also a non-blocking error — unless the hook sets [`"onError": "deny"`](#failing-closed-onerror-deny). A timed-out hook is killed, together with every process it started (its process group, on Unix); a hook counts as running until its stdout and stderr close, so a background process that keeps them open is killed too. Only the first 1 MiB of stdout and of stderr is kept.
+
+### Failing closed: `"onError": "deny"`
+
+By default a hook whose program is missing (a typo, a moved script: `sh -c`
+exits `127`), that exits with an unexpected status, or that times out lets the
+event proceed — a guard hook you rely on as policy would silently stop guarding.
+Set `"onError": "deny"` on such a hook to make those failures blocking instead:
+the failure becomes a `deny` decision whose reason describes it (for example
+`hook exited with code 127: sh: 1: ~/.claurst/hooks/guard.sh: not found`, or
+`hook timed out after 60s and was killed`), and the event handles the deny like
+any other — a `PreToolUse` hook returns
+`Blocked by PreToolUse hook: <reason>` as the tool result, `UserPromptSubmit`
+drops the prompt, `Stop` keeps the agent working, and so on. A hook that
+answers normally (exit 0 or 2) is unaffected. Without `onError`, behaviour is
+unchanged: failures stay non-blocking warnings.
 
 ### JSON on stdout
 
@@ -262,6 +278,26 @@ esac
 exit 0
 ```
 
+### Fail closed when the guard hook itself breaks
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "~/.claurst/hooks/check-bash.sh", "onError": "deny" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+If `check-bash.sh` goes missing, moves or hangs, every `Bash` call is blocked
+with the failure as its reason instead of running unguarded.
+
 ### Ask before touching production files
 
 ```bash
@@ -329,6 +365,7 @@ Hook failures, timeouts and skipped settings entries are logged as warnings (on 
 ## Differences from Claude Code
 
 - Only `command` hooks exist. The `prompt`, `agent` and `http` hook types, and the `async`, `once`, `statusMessage`, `shell` and `if` fields, are not implemented.
+- `onError` is Claurst-specific: Claude Code has no way to make a hook that fails to start, times out or exits unexpectedly block the event.
 - Implemented events: the ten above. Claude Code events such as `PermissionRequest`, `PostToolUseFailure`, `PostCompact`, `SubagentStart` and `Setup` are not; settings entries for them are skipped.
 - No `transcript_path`, `permission_mode`, `tool_use_id` or `notification_type` in the input.
 - `tool_response` is always `{ "content": string, "is_error": bool }`, not Claude Code's per-tool object.
