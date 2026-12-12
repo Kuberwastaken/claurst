@@ -260,6 +260,7 @@ pub fn perplexity() -> OpenAiCompatProvider {
         "https://api.perplexity.ai",
     )
     .with_api_key(key)
+    .with_header("X-Pplx-Integration", "claurst")
     .with_quirks(ProviderQuirks {
         include_usage_in_stream: true,
         ..Default::default()
