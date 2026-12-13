@@ -93,6 +93,7 @@ pub fn ollama() -> OpenAiCompatProvider {
             "prompt too long".to_string(),
             "exceeded.*context length".to_string(),
         ],
+        include_usage_in_stream: true,
         no_api_key_required: true,
         ollama_native_host: Some(native_host),
         ..Default::default()
