@@ -379,7 +379,9 @@ current working directory without any user confirmation.
 Read-only mode. File reads and searches are allowed; file writes and command
 execution are blocked. This matches the built-in `plan` agent's behaviour and
 is useful for code analysis sessions where you want to prevent accidental
-modifications.
+modifications. The mode is enforced before allow rules: a tool listed in
+`allowed_tools` or covered by a saved approval still cannot write or run
+commands while planning.
 
 The permission mode can also be overridden per-session on the command line:
 
@@ -399,11 +401,13 @@ optionally restricted to a pattern.
 
 1. A matching **deny** rule refuses the call, in every mode.
 2. `bypassPermissions` allows everything else.
-3. A matching **allow** rule allows the call without prompting.
-4. Otherwise the mode decides (see [Permission Modes](#permission-modes)):
-   reads inside the workspace run, `acceptEdits` covers workspace edits,
-   `plan` refuses writes, and everything else asks (headless runs refuse
-   instead of asking).
+3. `plan` allows reads and refuses everything else; no allow rule overrides
+   it, so a standing `allowed_tools` entry cannot turn planning into a
+   writing mode.
+4. A matching **allow** rule allows the call without prompting.
+5. Otherwise the mode decides (see [Permission Modes](#permission-modes)):
+   reads inside the workspace run, `acceptEdits` covers workspace edits, and
+   everything else asks (headless runs refuse instead of asking).
 
 Rules come from four places, all evaluated together:
 
