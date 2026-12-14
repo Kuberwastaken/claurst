@@ -1044,6 +1044,11 @@ pub async fn run_query_loop(
         // output-style persona) is routed into the dynamic block through
         // `append_system_prompt` / `output_style`, so the stable block stays
         // byte-identical across turns and keeps its prompt-cache entry.
+        // Per-turn notes whose text changes from one step to the next (todo
+        // nudge, goal state): sent as a <system-reminder> appended to the last
+        // message of THIS request only, so the system prompt and the history
+        // before it stay byte-identical and keep their prompt-cache entry.
+        let mut turn_reminders: Vec<String> = Vec::new();
         let system = {
             // Build a (possibly patched) config for system-prompt assembly.
             // Agent prompt prefix and todo nudge are both applied here.
@@ -1109,15 +1114,15 @@ pub async fn run_query_loop(
                 }
             }
 
-            // Apply todo nudge on turns > 2.
+            // Todo nudge on turns > 2. Its text changes whenever a todo is
+            // checked off, so it rides on the last message as a
+            // <system-reminder> instead of the system prompt: a local server's
+            // prefix cache (llama.cpp, vLLM…) would otherwise re-read the whole
+            // conversation every time the count changes.
             if turn > 2 {
                 let nudge = build_todo_nudge(&tool_ctx.session_id);
                 if !nudge.is_empty() {
-                    patched.append_system_prompt =
-                        Some(match patched.append_system_prompt.take() {
-                            Some(existing) => format!("{}\n\n{}", existing, nudge),
-                            None => nudge,
-                        });
+                    turn_reminders.push(nudge);
                 }
             }
 
@@ -1147,12 +1152,9 @@ pub async fn run_query_loop(
                 if let Some(goal) = claurst_core::GoalStore::open_default()
                     .and_then(|s| s.get_active_goal(&tool_ctx.session_id))
                 {
-                    let addendum = claurst_core::goal_system_prompt_addendum(&goal);
-                    patched.append_system_prompt =
-                        Some(match patched.append_system_prompt.take() {
-                            Some(existing) => format!("{}\n{}", existing, addendum),
-                            None => addendum,
-                        });
+                    // Changes every turn (turns used, elapsed): a trailing
+                    // reminder, not the system prompt (see the todo nudge).
+                    turn_reminders.push(claurst_core::goal_system_prompt_addendum(&goal));
                 }
             }
 
@@ -1185,6 +1187,11 @@ pub async fn run_query_loop(
         };
 
         let system_for_provider = system.clone(); // used by non-Anthropic dispatch below
+        let reminder = reminder_text(&turn_reminders);
+        let mut api_messages = api_messages;
+        if let Some(text) = &reminder {
+            append_reminder_api(&mut api_messages, text);
+        }
         let mut req_builder = CreateMessageRequest::builder(&effective_model, config.max_tokens)
             .messages(api_messages)
             .system(system)
@@ -1298,7 +1305,7 @@ pub async fn run_query_loop(
                         } else {
                             Vec::new()
                         };
-                    let provider_messages: Vec<claurst_core::types::Message> = messages
+                    let mut provider_messages: Vec<claurst_core::types::Message> = messages
                         .iter()
                         .map(|msg| {
                             let mut msg = msg.clone();
@@ -1330,6 +1337,10 @@ pub async fn run_query_loop(
                             msg
                         })
                         .collect();
+
+                    if let Some(text) = &reminder {
+                        append_reminder(&mut provider_messages, text);
+                    }
 
                     let provider_request = claurst_api::ProviderRequest {
                         model: model_id_str.to_owned(),
@@ -2461,10 +2472,94 @@ impl StreamHandler for ChannelStreamHandler {
 // Tests
 // ---------------------------------------------------------------------------
 
+
+// ---------------------------------------------------------------------------
+// Per-turn reminders (kept out of the system prompt for prompt caching)
+// ---------------------------------------------------------------------------
+
+/// The `<system-reminder>` block for this request's per-turn notes, or `None`.
+pub(crate) fn reminder_text(notes: &[String]) -> Option<String> {
+    let body: Vec<&str> = notes.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
+    if body.is_empty() {
+        return None;
+    }
+    Some(format!("<system-reminder>\n{}\n</system-reminder>", body.join("\n\n")))
+}
+
+/// Append the reminder to the last message when it is the user's (the usual
+/// case: a prompt or tool results); otherwise add a user message with it.
+pub(crate) fn append_reminder(messages: &mut Vec<claurst_core::types::Message>, text: &str) {
+    use claurst_core::types::{ContentBlock, Message, MessageContent, Role};
+    let block = ContentBlock::Text { text: text.to_string() };
+    match messages.last_mut() {
+        Some(last) if matches!(last.role, Role::User) => match &mut last.content {
+            MessageContent::Blocks(blocks) => blocks.push(block),
+            MessageContent::Text(t) => {
+                let original = std::mem::take(t);
+                last.content = MessageContent::Blocks(vec![ContentBlock::Text { text: original }, block]);
+            }
+        },
+        _ => messages.push(Message::user(text.to_string())),
+    }
+}
+
+/// Same as [`append_reminder`], on the Anthropic request messages.
+pub(crate) fn append_reminder_api(messages: &mut Vec<ApiMessage>, text: &str) {
+    let block = serde_json::json!({ "type": "text", "text": text });
+    match messages.last_mut() {
+        Some(last) if last.role == "user" => match &mut last.content {
+            serde_json::Value::Array(blocks) => blocks.push(block),
+            other => {
+                let original = std::mem::take(other);
+                let first = match original {
+                    serde_json::Value::String(s) => serde_json::json!({ "type": "text", "text": s }),
+                    v => v,
+                };
+                *other = serde_json::Value::Array(vec![first, block]);
+            }
+        },
+        _ => messages.push(ApiMessage { role: "user".to_string(), content: serde_json::Value::String(text.to_string()) }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use claurst_api::SystemPrompt;
+
+    #[test]
+    fn per_turn_reminders_ride_on_the_last_message_not_the_system_prompt() {
+        use claurst_core::types::{ContentBlock, Message, MessageContent};
+        assert_eq!(reminder_text(&[]), None);
+        assert_eq!(reminder_text(&["  ".to_string()]), None);
+        let text = reminder_text(&["You have 2 incomplete tasks.".to_string()]).unwrap();
+        assert_eq!(text, "<system-reminder>\nYou have 2 incomplete tasks.\n</system-reminder>");
+
+        // Plain-text user message: becomes [original, reminder]; earlier messages are untouched.
+        let mut msgs = vec![Message::user("first"), Message::assistant("ok"), Message::user("go on")];
+        let before = serde_json::to_string(&msgs[..2]).unwrap();
+        append_reminder(&mut msgs, &text);
+        assert_eq!(serde_json::to_string(&msgs[..2]).unwrap(), before);
+        match &msgs[2].content {
+            MessageContent::Blocks(b) => {
+                assert!(matches!(&b[0], ContentBlock::Text { text } if text == "go on"));
+                assert!(matches!(&b[1], ContentBlock::Text { text: t } if t == &text));
+            }
+            other => panic!("expected blocks, got {other:?}"),
+        }
+        // Last message from the assistant: a user message carries the reminder.
+        let mut msgs = vec![Message::user("a"), Message::assistant("b")];
+        append_reminder(&mut msgs, &text);
+        assert_eq!(msgs.len(), 3);
+
+        // Anthropic request messages: same rule on the JSON content.
+        let mut api = vec![ApiMessage { role: "user".into(), content: serde_json::json!("go on") }];
+        append_reminder_api(&mut api, &text);
+        assert_eq!(api[0].content, serde_json::json!([{ "type": "text", "text": "go on" }, { "type": "text", "text": text }]));
+        let mut api = vec![ApiMessage { role: "user".into(), content: serde_json::json!([{ "type": "tool_result", "tool_use_id": "t", "content": "x" }]) }];
+        append_reminder_api(&mut api, &text);
+        assert_eq!(api[0].content.as_array().unwrap().len(), 2);
+    }
 
     #[test]
     fn final_stream_usage_supplies_prompt_tokens_to_turn_usage() {
