@@ -699,6 +699,19 @@ These ids are also accepted by `--provider`. Each reads the listed environment v
 
 `custom-openai` is a generic OpenAI-compatible provider: configure it in `/connect` (Custom OpenAI-Compatible: URL + API key), or set `providers.custom-openai.api_base` (default `http://localhost:11434/v1`) and `api_key` in settings. It is only registered when an API key is configured.
 
+Streaming requests to `custom-openai` carry `"stream_options": {"include_usage": true}`, so the server sends a final usage chunk and token counts and cost are filled in (vLLM, SGLang, llama.cpp, Ollama and LM Studio accept it). For a strict server that rejects that field, turn it off with `providers.custom-openai.options.include_usage: false`:
+
+```json
+{
+  "providers": {
+    "custom-openai": {
+      "api_base": "http://127.0.0.1:8000/v1",
+      "options": { "include_usage": false }
+    }
+  }
+}
+```
+
 ---
 
 ## Per-Provider Configuration in settings.json
@@ -738,7 +751,7 @@ The `providers` map in `~/.claurst/settings.json` accepts per-provider `Provider
 | `enabled` | bool | Enable or disable the provider (default: `true`) |
 | `models_whitelist` | array of strings | Parsed but not currently enforced |
 | `models_blacklist` | array of strings | Parsed but not currently enforced |
-| `options` | object | Provider-specific options. Keys read today: `resource_name` (azure), `service_tier` (minimax). |
+| `options` | object | Provider-specific options. Keys read today: `resource_name` (azure), `service_tier` (minimax), `include_usage` (custom-openai, boolean, default `true`). |
 | `requestTimeoutSecs` | integer | Per-provider request timeout override (alias `request_timeout_secs`) |
 
 ## Model Registry

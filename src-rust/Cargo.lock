@@ -1072,6 +1072,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "unicode-width 0.2.0",

@@ -188,6 +188,11 @@ impl OpenAiCompatProvider {
         self
     }
 
+    /// Whether streaming requests ask for the final usage chunk.
+    pub fn requests_stream_usage(&self) -> bool {
+        self.quirks.include_usage_in_stream
+    }
+
     /// Override the base URL (e.g. from a user-supplied --api-base flag).
     ///
     /// Keep any native API host in sync with the OpenAI-compatible base URL.

@@ -180,10 +180,13 @@ pub struct App {
     /// Whether fast mode is currently active (model locked to FAST_MODE_MODEL).
     pub fast_mode: bool,
     /// Session-local max-turns override set via `/turns`. `None` = use the
-    /// config/agent default; `/turns off` stores a finite ceiling (1000
-    /// turns) rather than removing the cap. Not persisted —
-    /// it lives and dies with this session.
+    /// config/agent default; `/turns off` stores `u32::MAX`, which means no
+    /// limit. Not persisted — it lives and dies with this session.
     pub max_turns_override: Option<u32>,
+    /// The turn cap in force without a `/turns` override, and where it comes
+    /// from ("built-in default", "--max-turns", "agent 'plan'"); set by the
+    /// interactive loop, shown by `/turns`.
+    pub turn_cap_base: (u32, String),
     /// Current agent mode name: "build", "plan".
     pub agent_mode: Option<String>,
     /// Accent color derived from the current agent mode.
@@ -192,7 +195,17 @@ pub struct App {
     /// Set by `cycle_agent_mode` so the main loop can update the query config
     /// and tool list to match the newly-selected agent.
     pub agent_mode_changed: bool,
-    pub agent_status: Vec<(String, String)>,
+    /// Live agent panel under the prompt (rows come from the agent registry).
+    pub agents_panel: crate::agents_panel::AgentsPanelState,
+    /// Live view of one sub-agent (Enter on its panel row): replaces the
+    /// conversation pane while open; the prompt then addresses that agent.
+    pub agent_view: Option<crate::agent_view::AgentViewState>,
+    /// `/tasks`: the live list of the session's agents (running, finished,
+    /// and those that left the panel).
+    pub agent_tasks: crate::agent_tasks_view::AgentTasksView,
+    /// When Ctrl+X Ctrl+K was first pressed (a second press within 3 s
+    /// stops all background agents).
+    pub stop_all_armed_at: Option<std::time::Instant>,
     pub history_search: Option<HistorySearch>,
     pub keybindings: KeybindingResolver,
 
@@ -236,6 +249,10 @@ pub struct App {
     /// Incremented whenever transcript-visible state changes so rendering can
     /// reuse cached layout between keystrokes.
     pub transcript_version: Cell<u64>,
+    /// Bumped whenever the message list is cleared, truncated or replaced
+    /// (/clear, rewind, compaction, session switch or resume): a render
+    /// cache keyed by the list's address and length must never survive it.
+    pub messages_epoch: u64,
 
     // ---- New overlay / notification fields --------------------------------
 
@@ -577,6 +594,9 @@ pub struct App {
     pub last_selectable_area: Cell<ratatui::layout::Rect>,
     /// The prompt input area from the last render frame (used for focus routing).
     pub last_input_area: Cell<ratatui::layout::Rect>,
+    /// Where the slash-command suggestion popup was drawn last frame (zero
+    /// height when closed).
+    pub last_suggestions_area: Cell<ratatui::layout::Rect>,
     /// The footer's right column area (where tips are shown) from the last render.
     pub footer_right_column_area: Cell<ratatui::layout::Rect>,
     /// Which area of the TUI currently has keyboard focus.
@@ -730,10 +750,17 @@ impl App {
             effort_level: EffortLevel::Medium,
             fast_mode: false,
             max_turns_override: None,
+            turn_cap_base: (
+                claurst_core::constants::MAX_TURNS_DEFAULT,
+                "built-in default".to_string(),
+            ),
             agent_mode: None,
             agent_mode_changed: false,
             accent_color: ACCENT_BUILD,
-            agent_status: Vec::new(),
+            agents_panel: crate::agents_panel::AgentsPanelState::new(),
+            agent_view: None,
+            agent_tasks: Default::default(),
+            stop_all_armed_at: None,
             history_search: None,
             keybindings: KeybindingResolver::new(&user_keybindings),
             cursor_pos: 0,
@@ -753,6 +780,7 @@ impl App {
             last_turn_verb: None,
             turn_metadata: Vec::new(),
             transcript_version: Cell::new(0),
+            messages_epoch: 0,
             help_overlay: {
                 let mut overlay = HelpOverlay::new();
                 overlay.populate_from_commands(help_overlay_entries());
@@ -930,6 +958,7 @@ impl App {
             last_msg_area: Cell::new(ratatui::layout::Rect::default()),
             last_selectable_area: Cell::new(ratatui::layout::Rect::default()),
             last_input_area: Cell::new(ratatui::layout::Rect::default()),
+            last_suggestions_area: Cell::new(ratatui::layout::Rect::default()),
             footer_right_column_area: Cell::new(ratatui::layout::Rect::default()),
             focus: FocusTarget::Input,
             thinking_row_map: RefCell::new(std::collections::HashMap::new()),

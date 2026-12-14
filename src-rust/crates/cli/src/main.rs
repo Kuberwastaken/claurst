@@ -85,7 +85,8 @@ struct Cli {
     #[arg(long = "resume", num_args(0..=1), default_missing_value("__last__"))]
     resume: Option<String>,
 
-    /// Maximum number of agentic turns; reaching it ends a headless run with exit code 2
+    /// Maximum number of agentic turns (default 4294967295 = unlimited); reaching a
+    /// finite cap ends a headless run with exit code 2
     #[arg(long = "max-turns", default_value_t = claurst_core::constants::MAX_TURNS_DEFAULT)]
     max_turns: u32,
 
@@ -2025,6 +2026,22 @@ async fn session_skill_listings(
     }
 }
 
+/// The turn cap in force without a `/turns` override, as the loop resolves
+/// it (agent definition, else the configured cap), and where it comes from.
+fn turn_cap_base(config: &claurst_query::QueryConfig) -> (u32, String) {
+    if let Some(turns) = config.agent_definition.as_ref().and_then(|a| a.max_turns) {
+        let agent = config.agent_name.as_deref().unwrap_or("definition");
+        return (turns, format!("agent '{agent}'"));
+    }
+    // The configured cap is --max-turns (its default is the built-in one).
+    let source = if config.max_turns == claurst_core::constants::MAX_TURNS_DEFAULT {
+        "built-in default"
+    } else {
+        "--max-turns"
+    };
+    (config.max_turns, source.to_string())
+}
+
 async fn run_interactive(
     config: Config,
     mut settings: claurst_core::config::Settings,
@@ -2178,6 +2195,7 @@ async fn run_interactive(
     // state that would otherwise outlive a signalled exit and garble the shell.
     claurst_tui::spawn_signal_restore_watchers();
     let mut app = App::new(live_config.clone(), cost_tracker.clone());
+    app.turn_cap_base = turn_cap_base(&base_query_config);
     app.command_queue = Some(command_queue.clone());
     app.switch_session_input(&session.id, &session.id, command_queue.pending_user_messages());
     app.current_session_id = Some(session.id.clone());
@@ -2548,6 +2566,8 @@ async fn run_interactive(
         app.frame_count = app.frame_count.wrapping_add(1);
         app.tick_rustle_pose();
         app.notifications.tick();
+        // Prune finished agents past retention, update the agent panel.
+        app.tick_agents_panel();
 
         // Process file injection dialog outcome (if any)
         if let Some((outcome, pending_input, pending_imgs)) = app.file_injection_dialog.take_outcome() {
@@ -2693,7 +2713,11 @@ async fn run_interactive(
 
                     // Enter => submit input (but NOT when ANY dialog/overlay is open —
                     // dialogs handle their own Enter in handle_key_event).
-                    let any_dialog_open = app.any_modal_open();
+                    // A focused agent panel takes Enter (open agent) too, and
+                    // an open agent view takes it to message that agent.
+                    let any_dialog_open = app.any_modal_open()
+                        || app.agents_panel.focused
+                        || app.agent_view_owns_enter();
                     // Only a bare Enter submits/queues. A *modified* Enter
                     // (Shift/Alt/Ctrl+Enter) means "insert a newline" and must
                     // fall through to app.handle_key_event below, which inserts
@@ -2714,6 +2738,10 @@ async fn run_interactive(
                         // Both show in the queued-prompt dock until delivered.
                         let input = app.take_input();
                         if prompt_dispatch::try_bang(&mut app, &input) {
+                            continue;
+                        }
+                        // `/tasks` opens the agent list at once, mid-turn too.
+                        if app.run_immediate_slash_command(&input) {
                             continue;
                         }
                         if input.starts_with('/') {
@@ -3652,6 +3680,7 @@ async fn run_interactive(
                             base_query_config.agent_name = None;
                             base_query_config.agent_definition = None;
                         }
+                        app.turn_cap_base = turn_cap_base(&base_query_config);
                         tools_arc = tools_for_session(tool_ctx.mcp_manager.clone(), &base_query_config);
                     }
                     // Apply a confirmed /rewind. The model history is never
@@ -3724,6 +3753,19 @@ async fn run_interactive(
                 ct.cancel();
             }
             discard_turn_events = current_query.is_some();
+        }
+
+        // A prompt whose tool call was cancelled meanwhile (Esc, a stopped
+        // agent) is withdrawn instead of staying on screen for a dead call.
+        let withdrawn = pending_permissions.lock().withdraw_cancelled();
+        if app
+            .permission_request
+            .as_ref()
+            .is_some_and(|shown| withdrawn.contains(&shown.tool_use_id))
+        {
+            app.permission_request = None;
+            app.status_message =
+                Some("Permission request withdrawn: its tool call was cancelled.".to_string());
         }
 
         if app.permission_request.is_none() {

@@ -12,7 +12,10 @@
 // thread many parameters by design; splitting would obscure the control flow.
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent_events;
+pub mod agent_session;
 pub mod agent_tool;
+pub mod agent_transcript;
 pub mod auto_dream;
 pub mod away_summary;
 pub mod command_queue;
@@ -27,7 +30,18 @@ pub mod sanitize;
 pub mod session_memory;
 
 mod runner;
+#[cfg(test)]
+pub use agent_events::subscribe_agent_events;
+pub use agent_events::{
+    agent_cost_tracker, apply_query_event, publish_agent_event, status_for_outcome,
+    AgentEvent, AgentEventKind, AgentRun, ProgressState,
+};
+pub use agent_session::{AgentSession, Delivery, DeliveryMode, ResumeContext};
 pub use agent_tool::{init_team_swarm_runner, AgentTool};
+pub use agent_transcript::{
+    AgentTranscript, NoteKind, ToolCallStatus, TranscriptNote, TranscriptState,
+    TranscriptToolCall,
+};
 pub use command_queue::{drain_command_queue, CommandPriority, CommandQueue, QueuedCommand};
 pub use compact::{
     auto_compact_if_needed, auto_compact_threshold, calculate_messages_to_keep_index,
@@ -98,8 +112,7 @@ pub struct QueryConfig {
     pub max_turns: u32,
     /// Session-local turn-cap override (e.g. from `/turns`). When set it
     /// takes precedence over BOTH the agent definition and `max_turns`.
-    /// Always a finite cap; `/turns off` maps to a high ceiling, not to
-    /// "unlimited".
+    /// `/turns off` sets it to `UNLIMITED_TURNS` (`u32::MAX`): no cap.
     pub max_turns_override: Option<u32>,
     /// Whether the max-steps graceful degradation summary turn is enabled.
     /// When `false`, exceeding `max_turns` returns cold (last assistant
@@ -667,7 +680,9 @@ pub async fn run_query_loop(
     };
 
     loop {
-        turn += 1;
+        // Saturating: an unlimited run (`UNLIMITED_TURNS`) can never
+        // overflow, wrap or panic, however long it runs.
+        turn = claurst_core::constants::next_turn(turn);
         tool_ctx
             .current_turn
             .store(turn as usize, std::sync::atomic::Ordering::Relaxed);
@@ -678,7 +693,8 @@ pub async fn run_query_loop(
         // `degradation_done` is the anti-recursion guard: the summary turn is
         // dispatched exactly once, and re-exceeding the cap afterwards returns
         // cold. Applies to both goal and non-goal runs.
-        let degradation_turn = if turn > effective_max_turns {
+        // An unlimited cap (`u32::MAX`) never ends the run on its turn count.
+        let degradation_turn = if claurst_core::constants::turn_cap_reached(turn, effective_max_turns) {
             if !degradation_done {
                 if let Some(ref tx) = event_tx {
                     let _ = tx.send(QueryEvent::MaxTurnsReached {
@@ -1478,15 +1494,20 @@ pub async fn run_query_loop(
                                                 merge_provider_stream_usage(&mut usage, u);
                                             }
                                             claurst_api::StreamEvent::MessageDelta { stop_reason, usage: u } => {
-                                                stop_str = match stop_reason {
-                                                    Some(claurst_api::provider_types::StopReason::ToolUse) => "tool_use".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::MaxTokens) => "max_tokens".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::StopSequence) => "stop_sequence".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::ContentFiltered) => "content_filtered".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::EndTurn) => "end_turn".to_string(),
-                                                    Some(claurst_api::provider_types::StopReason::Other(s)) => s.clone(),
-                                                    None => "end_turn".to_string(),
-                                                };
+                                                // A delta without a stop reason only carries usage
+                                                // (e.g. the OpenAI `include_usage` chunk that follows
+                                                // the finish chunk): keep the stop reason already
+                                                // seen, which defaults to "end_turn".
+                                                if let Some(reason) = stop_reason {
+                                                    stop_str = match reason {
+                                                        claurst_api::provider_types::StopReason::ToolUse => "tool_use".to_string(),
+                                                        claurst_api::provider_types::StopReason::MaxTokens => "max_tokens".to_string(),
+                                                        claurst_api::provider_types::StopReason::StopSequence => "stop_sequence".to_string(),
+                                                        claurst_api::provider_types::StopReason::ContentFiltered => "content_filtered".to_string(),
+                                                        claurst_api::provider_types::StopReason::EndTurn => "end_turn".to_string(),
+                                                        claurst_api::provider_types::StopReason::Other(s) => s.clone(),
+                                                    };
+                                                }
                                                 if let Some(u) = u {
                                                     merge_provider_stream_usage(&mut usage, u);
                                                 }
@@ -1690,6 +1711,12 @@ pub async fn run_query_loop(
                             batch_rejection: claurst_tools::BatchRejection::default(),
                             ..tool_ctx.clone()
                         };
+                        // A cancel (Esc, a stopped agent, a parent cancel)
+                        // abandons the call in flight at once, as the
+                        // Anthropic path's batch does (issue #218); the calls
+                        // left are answered as cancelled so every tool_use
+                        // still gets its tool_result.
+                        let mut batch_cancelled = false;
                         for (tool_id, tool_name, tool_input) in tool_use_blocks {
                             // Notify TUI that a tool is starting (matches Anthropic path).
                             if let Some(ref tx) = event_tx {
@@ -1704,10 +1731,20 @@ pub async fn run_query_loop(
                                 // be parsed — return an error the model can see
                                 // and recover from (issues #215, #439).
                                 invalid_tool_input_result(&tool_name, err)
+                            } else if batch_cancelled || batch_ctx.cancel_token.is_cancelled() {
+                                batch_cancelled = true;
+                                ToolResult::error(TOOL_CANCELLED_MSG)
                             } else if batch_ctx.batch_rejection.is_rejected() {
                                 ToolResult::error(claurst_tools::BATCH_REJECTED_MSG)
                             } else {
-                                run_tool_with_hooks(&tool_name, tool_input, tools, &batch_ctx).await
+                                tokio::select! {
+                                    biased;
+                                    _ = batch_ctx.cancel_token.cancelled() => {
+                                        batch_cancelled = true;
+                                        ToolResult::error(TOOL_CANCELLED_MSG)
+                                    }
+                                    result = run_tool_with_hooks(&tool_name, tool_input, tools, &batch_ctx) => result,
+                                }
                             };
                             if let Some(ref tx) = event_tx {
                                 let _ = tx.send(QueryEvent::ToolEnd {
@@ -1745,6 +1782,11 @@ pub async fn run_query_loop(
                         }
                         messages.push(results_msg);
                         persist_step(config, messages);
+                        // Cancelled mid-batch: stop now rather than send the
+                        // (cancelled) results back to the model.
+                        if batch_cancelled {
+                            return QueryOutcome::Cancelled;
+                        }
                         continue; // loop for next turn
                     }
 
@@ -3448,6 +3490,9 @@ mod tests {
     #[path = "minimax_tests.rs"]
     mod minimax_tests;
 
+    #[path = "agent_run_tests.rs"]
+    mod agent_run_tests;
+
     #[tokio::test]
     async fn durable_queue_is_journaled_and_acknowledged_before_model_turn() {
         let dir = tempfile::tempdir().unwrap();
@@ -4217,6 +4262,89 @@ mod tests {
         );
     }
 
+    /// MAX TURNS (12/02): with the default cap (`u32::MAX`, unlimited) a run
+    /// that keeps calling tools is never stopped on its turn count: well
+    /// past the old 100-turn default it is still running with tools on
+    /// every request, no `MaxTurnsReached` was sent and no summary turn
+    /// was injected; it ends only when it is cancelled. The session
+    /// override set by `/turns off` behaves the same.
+    // Multi-threaded: the mock provider and tools answer at once, so on a
+    // single-threaded runtime the loop would never yield to the stopper.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_unlimited_default_cap_never_stops_a_run() {
+        for override_cap in [None, Some(claurst_core::constants::UNLIMITED_TURNS)] {
+            let recorded = Arc::new(StdMutex::new(Vec::new()));
+            let provider = Arc::new(RecordingProvider {
+                id: claurst_core::provider_id::ProviderId::new("mockprov"),
+                tools_empty_per_request: recorded.clone(),
+                systems_per_request: Arc::new(StdMutex::new(Vec::new())),
+                always_end_turn: false,
+            });
+            let mut registry = claurst_api::ProviderRegistry::new();
+            registry.register(provider);
+            let client = claurst_api::AnthropicClient::new(claurst_api::client::ClientConfig {
+                api_key: "test-key".to_string(),
+                ..Default::default()
+            })
+            .expect("build test client");
+            let mut ctx = deny_all_context();
+            ctx.session_id = "unlimited-test".to_string();
+            ctx.config.provider = Some("mockprov".to_string());
+            let mut config = make_config(None, None);
+            assert_eq!(QueryConfig::default().max_turns, u32::MAX, "unlimited by default");
+            config.model = "mock-model".to_string();
+            config.max_turns = QueryConfig::default().max_turns;
+            config.max_turns_override = override_cap;
+            config.provider_registry = Some(Arc::new(registry));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let stopper = {
+                let cancel = cancel.clone();
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    while recorded.lock().unwrap().len() < 130 {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                    cancel.cancel();
+                })
+            };
+            let tools = noop_tools();
+            let mut messages = vec![Message::user("start")];
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                run_query_loop(
+                    &client,
+                    &mut messages,
+                    &tools,
+                    &ctx,
+                    &config,
+                    claurst_core::cost::CostTracker::new(),
+                    Some(tx),
+                    cancel,
+                    None,
+                ),
+            )
+            .await
+            .expect("loop must not hang");
+            stopper.await.unwrap();
+            assert!(matches!(outcome, QueryOutcome::Cancelled), "{outcome:?}");
+            let recorded = recorded.lock().unwrap().clone();
+            assert!(recorded.len() >= 130, "ran past 100 turns: {}", recorded.len());
+            assert!(recorded.iter().all(|empty| !empty), "every request still had tools (no summary turn)");
+            let mut max_turns_events = 0;
+            while let Ok(event) = rx.try_recv() {
+                if matches!(event, QueryEvent::MaxTurnsReached { .. }) {
+                    max_turns_events += 1;
+                }
+            }
+            assert_eq!(max_turns_events, 0, "MaxTurnsReached never fires for an unlimited cap");
+            assert!(
+                !messages.iter().any(|m| m.get_all_text().contains("maximum number of steps")),
+                "no summary request was injected"
+            );
+        }
+    }
+
     /// (c-1) Turn-cap precedence (PR #398 review): the session override set
     /// via `/turns` must win over the agent definition's cap, which in turn
     /// wins over the plain config cap. Without the override field, a
@@ -4757,6 +4885,98 @@ mod tests {
 
     fn server_error(status: u16) -> claurst_api::ProviderError {
         claurst_api::parse_error_response(status, "upstream unavailable", &pid_scripted())
+    }
+
+    /// A finish chunk followed by the OpenAI `include_usage` chunk: the
+    /// usage-only delta (no stop reason) must not overwrite the real stop.
+    fn turn_then_usage_chunk(
+        stop: claurst_api::provider_types::StopReason,
+    ) -> Vec<Result<claurst_api::StreamEvent, claurst_api::ProviderError>> {
+        use claurst_api::StreamEvent;
+        vec![
+            Ok(StreamEvent::MessageStart {
+                id: uuid::Uuid::new_v4().to_string(),
+                model: "mock-model".to_string(),
+                usage: UsageInfo::default(),
+            }),
+            Ok(StreamEvent::TextDelta {
+                index: 0,
+                text: "partial answer".to_string(),
+            }),
+            Ok(StreamEvent::MessageDelta {
+                stop_reason: Some(stop),
+                usage: None,
+            }),
+            Ok(StreamEvent::MessageDelta {
+                stop_reason: None,
+                usage: Some(UsageInfo {
+                    input_tokens: 12,
+                    output_tokens: 8,
+                    ..Default::default()
+                }),
+            }),
+            Ok(StreamEvent::MessageStop),
+        ]
+    }
+
+    fn turn_completes(run: &ScriptedRun) -> Vec<(String, Option<UsageInfo>)> {
+        run.events
+            .iter()
+            .filter_map(|e| match e {
+                QueryEvent::TurnComplete { stop_reason, usage, .. } => {
+                    Some((stop_reason.clone(), usage.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn usage_only_delta_keeps_max_tokens_stop_reason() {
+        use claurst_api::provider_types::StopReason;
+        let run = drive_scripted_with(
+            vec![ScriptStep::Stream(turn_then_usage_chunk(StopReason::MaxTokens))],
+            0,
+            noop_tools(),
+            Some(1),
+            Vec::new(),
+            None,
+            None,
+        )
+        .await;
+        let turns = turn_completes(&run);
+        let (first_stop, first_usage) = turns.first().expect("a TurnComplete").clone();
+        // The TUI's auto-poke only fires on "end_turn"
+        // (`check_auto_poke`, see test_check_auto_poke_ignores_abort_and_max_tokens);
+        // a truncated turn must report max_tokens.
+        assert_eq!(first_stop, "max_tokens", "events: {:?}", run.events);
+        let usage = first_usage.expect("usage reported");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 8), "usage still merged");
+    }
+
+    #[tokio::test]
+    async fn usage_only_delta_keeps_content_filtered_and_end_turn() {
+        use claurst_api::provider_types::StopReason;
+        let run = drive_scripted(
+            vec![ScriptStep::Stream(turn_then_usage_chunk(StopReason::ContentFiltered))],
+            0,
+            noop_tools(),
+        )
+        .await;
+        assert_eq!(turn_completes(&run).first().unwrap().0, "content_filtered");
+
+        let run = drive_scripted(
+            vec![ScriptStep::Stream(turn_then_usage_chunk(StopReason::EndTurn))],
+            0,
+            noop_tools(),
+        )
+        .await;
+        assert!(matches!(run.outcome, QueryOutcome::EndTurn { .. }));
+        let turns = turn_completes(&run);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].0, "end_turn");
+        let usage = turns[0].1.clone().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 8));
     }
 
     #[tokio::test]

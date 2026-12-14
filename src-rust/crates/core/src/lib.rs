@@ -3423,9 +3423,39 @@ pub mod constants {
     pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
     pub const MAX_TOKENS_HARD_LIMIT: u32 = 65_536;
     pub const DEFAULT_COMPACT_THRESHOLD: f32 = 0.9;
-    /// Default turn cap (`--max-turns`). High enough that real agentic tasks
-    /// finish; it guards against runaway loops, not normal work (#473).
-    pub const MAX_TURNS_DEFAULT: u32 = 100;
+    /// A turn cap of this value means "no limit": the loop never stops on
+    /// its turn count and its counter saturates instead of wrapping.
+    pub const UNLIMITED_TURNS: u32 = u32::MAX;
+    /// Default turn cap (`--max-turns`, sub-agents without an explicit cap):
+    /// unlimited. A run ends when the model ends its turn, the user stops it
+    /// or a budget is reached, not after a fixed number of turns.
+    pub const MAX_TURNS_DEFAULT: u32 = UNLIMITED_TURNS;
+
+    /// `true` when `max_turns` means "no limit" ([`UNLIMITED_TURNS`]).
+    pub fn turns_unlimited(max_turns: u32) -> bool {
+        max_turns == UNLIMITED_TURNS
+    }
+
+    /// `true` once `turn` (1-based, the turn about to run) is past the cap
+    /// `max_turns`. Never true for an unlimited cap.
+    pub fn turn_cap_reached(turn: u32, max_turns: u32) -> bool {
+        !turns_unlimited(max_turns) && turn > max_turns
+    }
+
+    /// The next turn number: saturates at `u32::MAX`, so a run that never
+    /// stops can never overflow, wrap to 0 or panic.
+    pub fn next_turn(turn: u32) -> u32 {
+        turn.saturating_add(1)
+    }
+
+    /// A turn cap for display: the number, or "unlimited".
+    pub fn format_turn_cap(max_turns: u32) -> String {
+        if turns_unlimited(max_turns) {
+            "unlimited".to_string()
+        } else {
+            max_turns.to_string()
+        }
+    }
     pub const MAX_TOOL_ERRORS: u32 = 3;
 
     // API endpoints & headers
@@ -6016,11 +6046,36 @@ pub mod cost {
         cache_read_tokens: AtomicU64,
         pricing: parking_lot::RwLock<Option<ModelPricing>>,
         subscription: AtomicBool,
+        /// Tracker that also receives every `add_usage` (see [`Self::child_of`]).
+        parent: Option<Arc<CostTracker>>,
+        /// The tracker's own usage (not forwarded from children): the part
+        /// priced at this tracker's own rate.
+        own_input_tokens: AtomicU64,
+        own_output_tokens: AtomicU64,
+        own_cache_creation_tokens: AtomicU64,
+        own_cache_read_tokens: AtomicU64,
+        /// Cost of usage forwarded from child trackers, each priced at the
+        /// child's own rate when it was added (USD).
+        children_cost: parking_lot::Mutex<f64>,
     }
 
     impl CostTracker {
         pub fn new() -> Arc<Self> {
             Arc::new(Self::default())
+        }
+
+        /// A tracker for one sub-agent: it counts that agent's own usage and
+        /// forwards every `add_usage` to `parent`, so session token totals
+        /// stay exactly as before. Pricing and subscription are set on the
+        /// child separately (they default to unknown / per-token). The
+        /// parent receives the child's tokens and the child's cost priced at
+        /// the child's own rate, so a parent's cost never re-prices a child's
+        /// tokens at the parent's model rate.
+        pub fn child_of(parent: Arc<CostTracker>) -> Arc<Self> {
+            Arc::new(Self {
+                parent: Some(parent),
+                ..Default::default()
+            })
         }
 
         pub fn with_model(model: &str) -> Arc<Self> {
@@ -6065,6 +6120,25 @@ pub mod cost {
             cache_creation: u64,
             cache_read: u64
         ) {
+            self.add_totals(input, output, cache_creation, cache_read);
+            self.own_input_tokens.fetch_add(input, Ordering::Relaxed);
+            self.own_output_tokens.fetch_add(output, Ordering::Relaxed);
+            self.own_cache_creation_tokens
+                .fetch_add(cache_creation, Ordering::Relaxed);
+            self.own_cache_read_tokens
+                .fetch_add(cache_read, Ordering::Relaxed);
+            if let Some(parent) = &self.parent {
+                let cost = self.priced(
+                    input as f64,
+                    output as f64,
+                    cache_creation as f64,
+                    cache_read as f64,
+                );
+                parent.add_child_usage(input, output, cache_creation, cache_read, cost);
+            }
+        }
+
+        fn add_totals(&self, input: u64, output: u64, cache_creation: u64, cache_read: u64) {
             self.input_tokens.fetch_add(input, Ordering::Relaxed);
             self.output_tokens.fetch_add(output, Ordering::Relaxed);
             self.cache_creation_tokens
@@ -6073,7 +6147,28 @@ pub mod cost {
                 .fetch_add(cache_read, Ordering::Relaxed);
         }
 
-        pub fn total_cost_usd(&self) -> f64 {
+        /// Usage a child tracker forwarded: counted in the totals, and its
+        /// already-priced `cost` added as is; both passed further up.
+        fn add_child_usage(
+            &self,
+            input: u64,
+            output: u64,
+            cache_creation: u64,
+            cache_read: u64,
+            cost: f64,
+        ) {
+            self.add_totals(input, output, cache_creation, cache_read);
+            if cost != 0.0 {
+                *self.children_cost.lock() += cost;
+            }
+            if let Some(parent) = &self.parent {
+                parent.add_child_usage(input, output, cache_creation, cache_read, cost);
+            }
+        }
+
+        /// `tokens` priced at this tracker's own rate: zero on a subscription
+        /// or without a known price (issue #499).
+        fn priced(&self, input: f64, output: f64, cache_creation: f64, cache_read: f64) -> f64 {
             if self.is_subscription() {
                 return 0.0;
             }
@@ -6082,16 +6177,23 @@ pub mod cost {
                 // than guessing a per-token rate (issue #499).
                 return 0.0;
             };
-            let input = self.input_tokens.load(Ordering::Relaxed) as f64;
-            let output = self.output_tokens.load(Ordering::Relaxed) as f64;
-            let cache_creation = self.cache_creation_tokens.load(Ordering::Relaxed) as f64;
-            let cache_read = self.cache_read_tokens.load(Ordering::Relaxed) as f64;
-
             (input * pricing.input_per_mtk
                 + output * pricing.output_per_mtk
                 + cache_creation * pricing.cache_creation_per_mtk
                 + cache_read * pricing.cache_read_per_mtk)
                 / 1_000_000.0
+        }
+
+        /// Cost of this tracker's own usage at its own rate, plus the cost
+        /// child trackers forwarded (each priced at the child's rate).
+        pub fn total_cost_usd(&self) -> f64 {
+            let own = self.priced(
+                self.own_input_tokens.load(Ordering::Relaxed) as f64,
+                self.own_output_tokens.load(Ordering::Relaxed) as f64,
+                self.own_cache_creation_tokens.load(Ordering::Relaxed) as f64,
+                self.own_cache_read_tokens.load(Ordering::Relaxed) as f64,
+            );
+            own + *self.children_cost.lock()
         }
 
         pub fn total_tokens(&self) -> u64 {
@@ -6489,11 +6591,13 @@ pub use oauth::OAuthTokens;
 //              system_prompt, memdir, oauth_config
 // ---------------------------------------------------------------------------
 pub mod accounts;
+pub mod agent_registry;
 pub mod analytics;
 pub mod bash_classifier;
 pub mod codex_oauth;
 pub mod context_collapse;
 pub mod effort;
+pub mod foreground_jobs;
 pub mod feature_gates;
 pub mod import_config;
 pub mod keybindings;
@@ -6550,6 +6654,25 @@ pub mod tasks {
                 TaskStatus::Failed(reason) => write!(f, "failed: {}", reason),
                 TaskStatus::Cancelled => write!(f, "cancelled"),
             }
+        }
+    }
+
+    /// A task's listing fields without its output
+    /// ([`TaskRegistry::summaries`]).
+    #[derive(Debug, Clone)]
+    pub struct TaskSummary {
+        pub id: String,
+        pub name: String,
+        pub status: TaskStatus,
+        pub started_at: DateTime<Utc>,
+        pub completed_at: Option<DateTime<Utc>>,
+        /// The last non-blank output line, if any.
+        pub last_output_line: Option<String>,
+    }
+
+    impl TaskSummary {
+        pub fn is_running(&self) -> bool {
+            matches!(self.status, TaskStatus::Running)
         }
     }
 
@@ -6715,6 +6838,33 @@ pub mod tasks {
             self.tasks.get(id).map(|e| e.clone())
         }
 
+        /// The listing fields of all tasks (no output copied), ordered by
+        /// `started_at` ascending: what a list view needs each frame.
+        pub fn summaries(&self) -> Vec<TaskSummary> {
+            let mut tasks: Vec<TaskSummary> = self
+                .tasks
+                .iter()
+                .map(|e| {
+                    let t = e.value();
+                    TaskSummary {
+                        id: t.id.clone(),
+                        name: t.name.clone(),
+                        status: t.status.clone(),
+                        started_at: t.started_at,
+                        completed_at: t.completed_at,
+                        last_output_line: t
+                            .output
+                            .iter()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .cloned(),
+                    }
+                })
+                .collect();
+            tasks.sort_by_key(|t| t.started_at);
+            tasks
+        }
+
         /// Return a snapshot of all tasks, ordered by `started_at` ascending.
         pub fn list(&self) -> Vec<BackgroundTask> {
             let mut tasks: Vec<BackgroundTask> =
@@ -6726,6 +6876,22 @@ pub mod tasks {
         /// Mark a task as `Completed`.  No-op if unknown or already terminal.
         pub fn complete(&self, id: &str) {
             self.update_status(id, TaskStatus::Completed);
+        }
+
+        /// Run a finished task again (a resumed sub-agent): back to
+        /// `Running` with a fresh cancellation token, so `cancel` (the
+        /// monitor tool) stops the new run. Unlike `update_status` this also
+        /// revives a `Cancelled` task. Returns `false` for unknown ids.
+        pub fn restart(&self, id: &str, token: CancellationToken) -> bool {
+            match self.tasks.get_mut(id) {
+                Some(mut entry) => {
+                    entry.status = TaskStatus::Running;
+                    entry.completed_at = None;
+                    entry.cancel_token = Some(token);
+                    true
+                }
+                None => false,
+            }
         }
 
         /// Attach a cancellation token to a task so it can later be signalled by
@@ -6809,6 +6975,27 @@ pub mod tasks {
             registry.set_output_file(&id, std::path::PathBuf::from("/spill/x.txt"), false);
             let rendered = registry.get(&id).unwrap().render_output();
             assert!(rendered.ends_with("line 99999\n\nFull output: /spill/x.txt"));
+        }
+
+        /// Residual pass FW-8: summaries carry the listing fields and the
+        /// last output line, in start order, without the output.
+        #[test]
+        fn summaries_list_tasks_without_their_output() {
+            let registry = TaskRegistry::new();
+            let a = registry.register(BackgroundTask::new("first command"));
+            let b = registry.register(BackgroundTask::new("second command"));
+            registry.append_output(&a, "line one");
+            registry.append_output(&a, "last line");
+            registry.append_output(&a, "   ");
+            registry.complete(&b);
+            let rows = registry.summaries();
+            assert_eq!(rows.len(), 2);
+            let first = rows.iter().find(|t| t.id == a).unwrap();
+            assert_eq!(first.last_output_line.as_deref(), Some("last line"));
+            assert!(first.is_running());
+            let second = rows.iter().find(|t| t.id == b).unwrap();
+            assert!(!second.is_running() && second.last_output_line.is_none());
+            assert!(rows[0].started_at <= rows[1].started_at);
         }
 
         #[test]
@@ -7722,6 +7909,92 @@ mod tests {
         tracker.set_pricing(Some(cost::ModelPricing::HAIKU));
         tracker.add_usage(1_000_000, 1_000_000, 0, 0);
         assert_eq!(tracker.total_cost_usd(), 0.80 + 4.0);
+    }
+
+    #[test]
+    fn child_tracker_counts_own_usage_and_forwards_to_parent() {
+        let parent = CostTracker::with_model("claude-sonnet-4-5");
+        parent.add_usage(10, 1, 0, 0);
+        let child = CostTracker::child_of(parent.clone());
+        child.set_pricing(Some(cost::ModelPricing::HAIKU));
+        child.add_usage(1_000_000, 1_000_000, 5, 7);
+
+        // The child sees only its own usage, priced at its own rate.
+        assert_eq!(child.input_tokens(), 1_000_000);
+        assert_eq!(child.output_tokens(), 1_000_000);
+        assert_eq!(child.cache_creation_tokens(), 5);
+        assert_eq!(child.cache_read_tokens(), 7);
+        let haiku = 0.80 + 4.0 + (5.0 * 1.0 + 7.0 * 0.08) / 1_000_000.0;
+        assert!((child.total_cost_usd() - haiku).abs() < 1e-12);
+
+        // The parent's totals include the child's usage, as before.
+        assert_eq!(parent.input_tokens(), 1_000_010);
+        assert_eq!(parent.output_tokens(), 1_000_001);
+        assert_eq!(parent.cache_creation_tokens(), 5);
+        assert_eq!(parent.cache_read_tokens(), 7);
+    }
+
+    /// R2: a parent's cost prices its own tokens at its own rate and its
+    /// children's tokens at each child's rate (forwarded through every
+    /// level), never re-pricing a child's tokens at the parent's rate.
+    #[test]
+    fn parent_cost_prices_children_at_their_own_rates() {
+        let session = CostTracker::new();
+        session.set_pricing(Some(cost::ModelPricing::OPUS));
+        let parent = CostTracker::child_of(session.clone());
+        parent.set_pricing(Some(cost::ModelPricing::SONNET));
+        let haiku_child = CostTracker::child_of(parent.clone());
+        haiku_child.set_pricing(Some(cost::ModelPricing::HAIKU));
+        let subscription_child = CostTracker::child_of(parent.clone());
+        subscription_child.set_subscription(true);
+        subscription_child.set_pricing(Some(cost::ModelPricing::OPUS));
+        let unknown_grandchild = CostTracker::child_of(haiku_child.clone());
+
+        parent.add_usage(1_000_000, 0, 0, 0); // $3 at Sonnet
+        haiku_child.add_usage(1_000_000, 1_000_000, 0, 0); // $0.80 + $4 at Haiku
+        subscription_child.add_usage(5_000_000, 0, 0, 0); // $0: subscription
+        unknown_grandchild.add_usage(2_000_000, 0, 0, 0); // $0: no known price
+
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(haiku_child.total_cost_usd(), 4.80), "{}", haiku_child.total_cost_usd());
+        assert!(close(subscription_child.total_cost_usd(), 0.0));
+        assert!(close(parent.total_cost_usd(), 3.0 + 4.80), "{}", parent.total_cost_usd());
+        // The old behaviour would have priced 9M input + 1M output at Sonnet.
+        assert!(!close(parent.total_cost_usd(), (9.0 * 3.0) + 15.0));
+        assert!(close(session.total_cost_usd(), 7.80), "session counts each child at its rate");
+        assert_eq!(parent.input_tokens(), 9_000_000, "token totals still include the subtree");
+        assert_eq!(session.input_tokens(), 9_000_000);
+        assert_eq!(session.output_tokens(), 1_000_000);
+
+        // The session's own usage is still priced at the session's rate.
+        session.add_usage(1_000_000, 0, 0, 0);
+        assert!(close(session.total_cost_usd(), 7.80 + 15.0));
+    }
+
+    /// MAX TURNS (12/02): the default cap is u32::MAX, which means no limit;
+    /// the counter saturates; finite caps work as before.
+    #[test]
+    fn unlimited_turns_never_hit_the_cap_and_the_counter_saturates() {
+        use constants::*;
+        assert_eq!(MAX_TURNS_DEFAULT, u32::MAX);
+        assert_eq!(UNLIMITED_TURNS, 4_294_967_295);
+        assert!(turns_unlimited(MAX_TURNS_DEFAULT));
+        // Unlimited: never reached, not even at the last turn number.
+        for turn in [1, 100, 101, 1_000, 1_000_000_000, u32::MAX - 1, u32::MAX] {
+            assert!(!turn_cap_reached(turn, UNLIMITED_TURNS), "turn {turn}");
+        }
+        // The counter saturates instead of wrapping or panicking.
+        assert_eq!(next_turn(u32::MAX - 1), u32::MAX);
+        assert_eq!(next_turn(u32::MAX), u32::MAX);
+        assert_eq!(next_turn(0), 1);
+        // Finite caps are unchanged: turn N+1 is past a cap of N.
+        assert!(!turn_cap_reached(100, 100));
+        assert!(turn_cap_reached(101, 100));
+        assert!(turn_cap_reached(2, 1));
+        assert!(!turn_cap_reached(u32::MAX - 1, u32::MAX - 1));
+        assert!(turn_cap_reached(u32::MAX, u32::MAX - 1), "the largest finite cap still fires");
+        assert_eq!(format_turn_cap(UNLIMITED_TURNS), "unlimited");
+        assert_eq!(format_turn_cap(25), "25");
     }
 
     #[test]

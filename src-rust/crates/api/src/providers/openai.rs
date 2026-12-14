@@ -635,6 +635,102 @@ mod tests {
     use super::*;
     use claurst_core::types::Message;
 
+    /// Serve one streaming chat completion (`sse` is the response body) on a
+    /// loopback port; returns the base URL and the request it received.
+    async fn serve_sse_once(sse: &'static str) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    return;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + length {
+                    let _ = request_tx.send(raw[end + 4..].to_vec());
+                    break;
+                }
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(sse.as_bytes()).await.unwrap();
+            socket.shutdown().await.ok();
+        });
+        (format!("http://{address}"), request_rx)
+    }
+
+    /// The final usage-only chunk (`"choices": []`, sent because the request
+    /// asks for `stream_options.include_usage`) must reach the consumer; the
+    /// stream reader used to skip it, so the built-in `openai` provider
+    /// reported zero tokens. The finish chunk's stop reason is not touched.
+    #[tokio::test]
+    async fn the_final_usage_only_chunk_is_not_dropped() {
+        use futures::StreamExt;
+        const SSE: &str = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, seen_request) = serve_sse_once(SSE).await;
+        let provider = OpenAiProvider::new("test-key".to_string()).with_base_url(base);
+        let request = ProviderRequest {
+            model: "gpt-4o".to_string(),
+            messages: vec![Message::user("hello")],
+            system_prompt: None,
+            tools: Vec::new(),
+            max_tokens: 64,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: Vec::new(),
+            thinking: None,
+            provider_options: json!({}),
+        };
+        let mut stream = provider.create_message_stream(request).await.expect("stream opens");
+        let mut deltas = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event.expect("no stream error") {
+                StreamEvent::MessageDelta { stop_reason, usage } => deltas.push((stop_reason, usage)),
+                StreamEvent::MessageStop => break,
+                _ => {}
+            }
+        }
+        assert!(
+            matches!(deltas.first(), Some((Some(StopReason::EndTurn), _))),
+            "finish chunk keeps its stop reason: {deltas:?}"
+        );
+        let usage = deltas
+            .iter()
+            .rev()
+            .find_map(|(_, usage)| usage.as_ref().filter(|u| u.output_tokens > 0))
+            .unwrap_or_else(|| panic!("the usage-only chunk was dropped: {deltas:?}"));
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+        assert!(
+            matches!(deltas.last(), Some((None, Some(_)))),
+            "the usage-only delta carries no stop reason: {deltas:?}"
+        );
+        // Review "cannot verify": the request itself asks for that chunk.
+        let body: Value = serde_json::from_slice(&seen_request.await.expect("request seen")).unwrap();
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["stream_options"]["include_usage"], json!(true), "{body}");
+    }
+
     #[test]
     fn user_tool_results_become_tool_messages() {
         let messages = vec![
@@ -946,7 +1042,22 @@ impl LlmProvider for OpenAiProvider {
 
                     let choice = match choices.first() {
                         Some(c) => c,
-                        None => continue,
+                        None => {
+                            // The final `stream_options.include_usage` chunk
+                            // (OpenAI and compatible servers) carries
+                            // `"choices": []` next to the usage; skipping it
+                            // dropped the usage and left token counts at 0.
+                            if let Some(usage_val) =
+                                chunk_json.get("usage").filter(|u| u.is_object())
+                            {
+                                let usage = OpenAiProvider::parse_usage(Some(usage_val));
+                                yield Ok(StreamEvent::MessageDelta {
+                                    stop_reason: None,
+                                    usage: Some(usage),
+                                });
+                            }
+                            continue;
+                        }
                     };
 
                     let delta = match choice.get("delta") {
