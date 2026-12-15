@@ -212,6 +212,122 @@ pub fn scan(command: &str) -> Scan {
     }
 }
 
+/// Decode a bash ANSI-C quoted string (`$'...'`) starting at the `$` at
+/// `start`, returning its value and the index just past the closing quote.
+/// Escaped quotes no longer close the string, so operators inside cannot
+/// desynchronise the scanner. Unsupported byte escapes are treated as opaque.
+fn ansi_c_quoted(chars: &[char], start: usize) -> Result<(String, usize), OpaqueReason> {
+    let mut word = String::new();
+    let mut i = start + 2;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' {
+            return Ok((word, i + 1));
+        }
+        if ch != '\\' {
+            word.push(ch);
+            i += 1;
+            continue;
+        }
+        let Some(&escape) = chars.get(i + 1) else {
+            return Err(OpaqueReason::Unterminated);
+        };
+        i += 2;
+        match escape {
+            'a' => word.push('\u{7}'),
+            'b' => word.push('\u{8}'),
+            'e' | 'E' => word.push('\u{1b}'),
+            'f' => word.push('\u{c}'),
+            'n' => word.push('\n'),
+            'r' => word.push('\r'),
+            't' => word.push('\t'),
+            'v' => word.push('\u{b}'),
+            '\\' => word.push('\\'),
+            '\'' => word.push('\''),
+            '"' => word.push('"'),
+            '?' => word.push('?'),
+            '\n' => {}
+            '\r' if chars.get(i) == Some(&'\n') => i += 1,
+            '0'..='7' => {
+                let mut value = escape.to_digit(8).unwrap_or_default();
+                for _ in 0..2 {
+                    let Some(digit) = chars.get(i).and_then(|c| c.to_digit(8)) else {
+                        break;
+                    };
+                    value = value * 8 + digit;
+                    i += 1;
+                }
+                if value == 0 || value > 0x7f {
+                    return Err(OpaqueReason::Invalid);
+                }
+                word.push(char::from_u32(value).ok_or(OpaqueReason::Invalid)?);
+            }
+            'x' => {
+                let mut value = None;
+                for _ in 0..2 {
+                    let Some(digit) = chars.get(i).and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    value = Some(value.unwrap_or(0) * 16 + digit);
+                    i += 1;
+                }
+                match value {
+                    None => {
+                        word.push('\\');
+                        word.push('x');
+                    }
+                    Some(value) if value > 0 && value <= 0x7f => {
+                        word.push(char::from_u32(value).ok_or(OpaqueReason::Invalid)?);
+                    }
+                    Some(_) => return Err(OpaqueReason::Invalid),
+                }
+            }
+            'u' | 'U' => {
+                let max_digits = if escape == 'u' { 4 } else { 8 };
+                let mut value = None;
+                for _ in 0..max_digits {
+                    let Some(digit) = chars.get(i).and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    value = Some(value.unwrap_or(0) * 16 + digit);
+                    i += 1;
+                }
+                match value {
+                    None => {
+                        word.push('\\');
+                        word.push(escape);
+                    }
+                    Some(0) => return Err(OpaqueReason::Invalid),
+                    Some(value) => {
+                        word.push(char::from_u32(value).ok_or(OpaqueReason::Invalid)?);
+                    }
+                }
+            }
+            'c' => {
+                let control = *chars.get(i).ok_or(OpaqueReason::Unterminated)?;
+                if !control.is_ascii() {
+                    return Err(OpaqueReason::Invalid);
+                }
+                i += 1;
+                let value = if control == '?' {
+                    0x7f
+                } else {
+                    (control as u32) & 0x1f
+                };
+                if value == 0 {
+                    return Err(OpaqueReason::Invalid);
+                }
+                word.push(char::from_u32(value).ok_or(OpaqueReason::Invalid)?);
+            }
+            other => {
+                word.push('\\');
+                word.push(other);
+            }
+        }
+    }
+    Err(OpaqueReason::Unterminated)
+}
+
 fn split(command: &str) -> Result<Vec<SimpleCommand>, OpaqueReason> {
     let chars: Vec<char> = command.chars().collect();
     let mut s = Scanner {
@@ -244,6 +360,12 @@ fn split(command: &str) -> Result<Vec<SimpleCommand>, OpaqueReason> {
                 s.word.extend(&chars[i + 1..i + 1 + close]);
                 s.in_word = true;
                 i += close + 2;
+            }
+            '$' if next == Some('\'') => {
+                let (decoded, end) = ansi_c_quoted(&chars, i)?;
+                s.word.push_str(&decoded);
+                s.in_word = true;
+                i = end;
             }
             '"' => {
                 i += 1;
@@ -574,6 +696,20 @@ mod tests {
             vec![w(&["git", "commit", "-m", "a && b; c", "x | y", "esc aped"])]
         );
         assert_eq!(words(r#"echo "\$HOME \"q\"""#), vec![w(&["echo", "$HOME \"q\""])]);
+    }
+
+    #[test]
+    fn ansi_c_quotes_are_decoded_and_do_not_desync() {
+        assert_eq!(
+            words(r#"git status $'\'' ; rm -rf / #'"#),
+            vec![w(&["git", "status", "'"]), w(&["rm", "-rf", "/"])]
+        );
+        assert_eq!(words(r#"echo $'a;b&c'"#), vec![w(&["echo", "a;b&c"])]);
+        assert_eq!(words(r#"echo $'it\'s'"#), vec![w(&["echo", "it's"])]);
+        assert_eq!(words(r#"echo $'\x41\101\n'"#), vec![w(&["echo", "AA\n"])]);
+        assert_eq!(words(r#"echo $'\q'"#), vec![w(&["echo", r"\q"])]);
+        assert_eq!(opaque("echo $'unterminated"), OpaqueReason::Unterminated);
+        assert_eq!(opaque(r"echo $'\x80'"), OpaqueReason::Invalid);
     }
 
     #[test]
