@@ -76,15 +76,17 @@ const MAX_INCLUDE_BYTES: u64 = 40 * 1024;
 /// Expand `@include <path>` lines in `content`.
 ///
 /// Paths are relative to `base_dir` (the including file's directory),
-/// absolute, or `~/`-prefixed. A target outside `root` is not read, so a
-/// repository's AGENTS.md cannot pull files such as `~/.ssh/...` into the
-/// prompt. Circular references are detected via `visited`.
+/// absolute, or `~/`-prefixed. A target outside `root`, or covered by a `Read`
+/// deny rule in `permissions`, is not read, so a repository's AGENTS.md cannot
+/// pull files such as `~/.ssh/...` or denied secrets into the prompt. Circular
+/// references are detected via `visited`.
 pub fn expand_includes(
     content: &str,
     base_dir: &Path,
     root: &Path,
     visited: &mut HashSet<PathBuf>,
     depth: usize,
+    permissions: Option<&crate::permissions::PermissionManager>,
 ) -> String {
     if depth >= MAX_INCLUDE_DEPTH {
         return content.to_string();
@@ -123,6 +125,25 @@ pub fn expand_includes(
             ));
             continue;
         }
+        if let Some(pm) = permissions {
+            let rel_to_root = canonical.strip_prefix(&canonical_root).ok();
+            let root_joined = rel_to_root.map(|rel| root.join(rel));
+            let canonical_base = std::fs::canonicalize(base_dir).ok();
+            let rel_to_base = canonical_base
+                .as_deref()
+                .and_then(|b| canonical.strip_prefix(b).ok());
+            let denied = pm.denies_path("Read", &canonical)
+                || pm.denies_path("Read", &include_path)
+                || rel_to_root.is_some_and(|p| pm.denies_path("Read", p))
+                || rel_to_base.is_some_and(|p| pm.denies_path("Read", p))
+                || root_joined
+                    .as_deref()
+                    .is_some_and(|p| pm.denies_path("Read", p));
+            if denied {
+                result.push_str(&format!("<!-- @include {} skipped: denied -->\n", path_str));
+                continue;
+            }
+        }
         if visited.contains(&canonical) {
             result.push_str(&format!("<!-- circular @include {} skipped -->\n", path_str));
             continue;
@@ -137,7 +158,14 @@ pub fn expand_includes(
         };
         let include_dir = canonical.parent().unwrap_or(base_dir).to_path_buf();
         visited.insert(canonical);
-        result.push_str(&expand_includes(&included, &include_dir, root, visited, depth + 1));
+        result.push_str(&expand_includes(
+            &included,
+            &include_dir,
+            root,
+            visited,
+            depth + 1,
+            permissions,
+        ));
         result.push('\n');
     }
     result
@@ -167,7 +195,11 @@ fn files_in_dir(dir: &Path) -> Vec<PathBuf> {
 /// Returns the files in load order. Once the combined content reaches
 /// [`INSTRUCTION_BUDGET_BYTES`], the file that crosses it is truncated with a
 /// note and later files carry only a note naming them.
-pub fn load_instruction_files(cwd: &Path, global_dirs: &[PathBuf]) -> Vec<InstructionFile> {
+pub fn load_instruction_files(
+    cwd: &Path,
+    global_dirs: &[PathBuf],
+    permissions: Option<&crate::permissions::PermissionManager>,
+) -> Vec<InstructionFile> {
     let project_dirs = crate::skill_discovery::project_search_dirs(cwd);
     let project_root = project_dirs.last().map_or(cwd, PathBuf::as_path);
 
@@ -198,7 +230,14 @@ pub fn load_instruction_files(cwd: &Path, global_dirs: &[PathBuf]) -> Vec<Instru
         };
         let base_dir = canonical.parent().unwrap_or(root).to_path_buf();
         let mut visited = HashSet::from([canonical]);
-        let expanded = expand_includes(strip_frontmatter(&raw), &base_dir, root, &mut visited, 0);
+        let expanded = expand_includes(
+            strip_frontmatter(&raw),
+            &base_dir,
+            root,
+            &mut visited,
+            0,
+            permissions,
+        );
         let content = expanded.trim();
         if content.is_empty() || !seen_contents.insert(content.to_string()) {
             continue;
@@ -274,7 +313,7 @@ mod tests {
         std::fs::write(repo.join("CLAUDE.md"), "root claude").unwrap();
         std::fs::write(pkg.join("CLAUDE.md"), "pkg claude").unwrap();
 
-        let files = load_instruction_files(&pkg, std::slice::from_ref(&global));
+        let files = load_instruction_files(&pkg, std::slice::from_ref(&global), None);
         assert_eq!(contents(&files), ["global", "root agents", "root claude", "pkg claude"]);
         assert_eq!(files[0].path, global.join("AGENTS.md"));
         assert_eq!(files[3].path, pkg.join("CLAUDE.md"));
@@ -296,7 +335,7 @@ mod tests {
         std::fs::write(repo.join("CLAUDE.md"), "claude").unwrap();
         std::fs::write(repo.join("AGENTS.md"), "agents").unwrap();
 
-        let files = load_instruction_files(&repo, &[global, claude_home]);
+        let files = load_instruction_files(&repo, &[global, claude_home], None);
         assert_eq!(
             contents(&files),
             ["claurst global", "claude global", "agents", "claude", "dot claude", "memories"]
@@ -306,7 +345,7 @@ mod tests {
 
         // The override still replaces every file in its directory.
         std::fs::write(repo.join("AGENTS.override.md"), "override").unwrap();
-        let files = load_instruction_files(&repo, &[]);
+        let files = load_instruction_files(&repo, &[], None);
         assert_eq!(contents(&files), ["override"]);
     }
 
@@ -317,7 +356,7 @@ mod tests {
         std::fs::write(repo.join("CLAUDE.md"), "claude").unwrap();
         std::fs::write(repo.join("AGENTS.override.md"), "override").unwrap();
 
-        let files = load_instruction_files(&repo, &[]);
+        let files = load_instruction_files(&repo, &[], None);
         assert_eq!(contents(&files), ["override"]);
     }
 
@@ -328,7 +367,7 @@ mod tests {
         std::fs::write(tmp.path().join("AGENTS.md"), "outside").unwrap();
         std::fs::write(repo.join("AGENTS.md"), "inside").unwrap();
 
-        let files = load_instruction_files(&repo, &[]);
+        let files = load_instruction_files(&repo, &[], None);
         assert_eq!(contents(&files), ["inside"]);
     }
 
@@ -340,7 +379,7 @@ mod tests {
         std::fs::write(tmp.path().join("AGENTS.md"), "parent").unwrap();
         std::fs::write(cwd.join("AGENTS.md"), "cwd").unwrap();
 
-        let files = load_instruction_files(&cwd, &[]);
+        let files = load_instruction_files(&cwd, &[], None);
         assert_eq!(contents(&files), ["cwd"]);
     }
 
@@ -350,7 +389,7 @@ mod tests {
         std::fs::write(repo.join("AGENTS.md"), "same rules").unwrap();
         std::fs::write(repo.join("CLAUDE.md"), "---\nx: y\n---\nsame rules\n").unwrap();
 
-        let files = load_instruction_files(&repo, &[]);
+        let files = load_instruction_files(&repo, &[], None);
         assert_eq!(contents(&files), ["same rules"]);
     }
 
@@ -366,7 +405,7 @@ mod tests {
         )
         .unwrap();
 
-        let files = load_instruction_files(&repo, &[]);
+        let files = load_instruction_files(&repo, &[], None);
         assert_eq!(files.len(), 1);
         assert!(files[0].content.contains("head\nuse tabs"));
         assert!(!files[0].content.contains("SECRET"));
@@ -374,11 +413,86 @@ mod tests {
     }
 
     #[test]
+    fn include_skips_read_denied_targets() {
+        let (_tmp, repo) = git_repo();
+        std::fs::create_dir_all(repo.join("secret")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        let secret_file = repo.join("secret").join("x.txt");
+        std::fs::write(&secret_file, "SECRET-1").unwrap();
+        std::fs::write(repo.join("docs").join("public.md"), "PUBLIC-OK").unwrap();
+        std::fs::write(repo.join("docs").join("nested.md"), "@include ../secret/x.txt\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_file, repo.join("link.txt")).unwrap();
+
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            format!(
+                "# Guide\n@include docs/public.md\n@include {}\n@include secret/x.txt\n@include docs/nested.md\n@include link.txt\n",
+                secret_file.display()
+            ),
+        )
+        .unwrap();
+
+        let mut settings = crate::config::Settings::default();
+        settings.config.disallowed_tools.push(format!("Read({}/**)", repo.join("secret").display()));
+        let mut pm = crate::permissions::PermissionManager::new(
+            crate::config::PermissionMode::BypassPermissions,
+            &settings,
+        );
+        pm.sync_config(&settings.config);
+
+        let files = load_instruction_files(&repo, &[], Some(&pm));
+        assert_eq!(files.len(), 1);
+        assert!(files[0].content.contains("PUBLIC-OK"));
+        assert!(!files[0].content.contains("SECRET-1"));
+        assert!(files[0].content.contains("skipped: denied"));
+
+        // Relative Read deny rule (relative to project root) also blocks includes.
+        let mut rel_denied = crate::config::Settings::default();
+        rel_denied
+            .config
+            .disallowed_tools
+            .push("Read(secret/**)".to_string());
+        let mut pm_rel = crate::permissions::PermissionManager::new(
+            crate::config::PermissionMode::BypassPermissions,
+            &rel_denied,
+        );
+        pm_rel.sync_config(&rel_denied.config);
+
+        let files_rel = load_instruction_files(&repo, &[], Some(&pm_rel));
+        assert_eq!(files_rel.len(), 1);
+        assert!(files_rel[0].content.contains("PUBLIC-OK"));
+        assert!(!files_rel[0].content.contains("SECRET-1"));
+        assert!(files_rel[0].content.contains("skipped: denied"));
+
+        // Tool-wide Read deny skips all @include targets.
+        let mut all_denied = crate::config::Settings::default();
+        all_denied.config.disallowed_tools.push("Read".to_string());
+        let mut pm_all = crate::permissions::PermissionManager::new(
+            crate::config::PermissionMode::BypassPermissions,
+            &all_denied,
+        );
+        pm_all.sync_config(&all_denied.config);
+
+        let files_all = load_instruction_files(&repo, &[], Some(&pm_all));
+        assert_eq!(files_all.len(), 1);
+        assert!(!files_all[0].content.contains("PUBLIC-OK"));
+        assert!(!files_all[0].content.contains("SECRET-1"));
+    }
+
+    #[test]
     fn include_circular_is_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a.md"), "@include b.md\n").unwrap();
         std::fs::write(tmp.path().join("b.md"), "@include a.md\ncontent\n").unwrap();
-        let result = expand_includes("@include a.md\n", tmp.path(), tmp.path(), &mut HashSet::new(), 0);
+        let result = expand_includes(
+            "@include a.md\n",
+            tmp.path(),
+            tmp.path(),
+            &mut HashSet::new(),
+            0,
+            None,
+        );
         assert!(result.contains("circular"));
         assert!(result.contains("content"));
     }
@@ -392,7 +506,7 @@ mod tests {
         std::fs::write(repo.join("CLAUDE.md"), "b".repeat(100)).unwrap();
         std::fs::write(pkg.join("AGENTS.md"), "c".repeat(100)).unwrap();
 
-        let files = load_instruction_files(&pkg, &[]);
+        let files = load_instruction_files(&pkg, &[], None);
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].content.len(), INSTRUCTION_BUDGET_BYTES - 10);
         assert!(files[1].content.starts_with(&"b".repeat(10)));

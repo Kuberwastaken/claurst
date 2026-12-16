@@ -306,6 +306,11 @@ pub fn discover_skills(
 
     // ---- 3. Configured extra paths (with ~ expansion) -----------------------
     for path_str in &config_skills.paths {
+        if config_skills.skip_project_dirs
+            && config_skills.project_paths.iter().any(|p| p == path_str)
+        {
+            continue;
+        }
         add_dir(&resolve_path(path_str, cwd));
     }
 
