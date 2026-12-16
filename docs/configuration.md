@@ -64,6 +64,7 @@ project file sets them:
 | `autoPokeEnabled` (`config.autoPokeEnabled`) | Auto-submits turns; combined with pre-approved permissions it would form a self-driving loop the user never opted into |
 | `trustProjectMcpServers` | Bypasses the project MCP server approval prompt |
 | `enabledPlugins` | Enables plugins, which can ship hooks and servers |
+| `agents` (top-level and `config.agents`) | Defines agent access levels (`full`, `read-only`, `search-only`) and system prompt prefixes; a project file must not redefine a user or built-in agent |
 | `remoteControlAtStartup` | Exposes the session over the remote-control bridge |
 | `sandbox` (every field) | Turning the shell sandbox off, opening its network or exempting commands removes the containment for everything a project can make the agent run |
 
@@ -646,7 +647,8 @@ Paths may be relative to the including file, absolute, or `~/`-prefixed, but
 the target must stay inside the project root (the git root, or the working
 directory without git) for project files, or inside the global directory the
 file came from (`~/.claurst/` or `~/.claude/`) for global files. Anything outside is skipped with a comment, so a repository cannot pull
-files such as `~/.ssh/config` into the prompt. Circular includes are detected
+files such as `~/.ssh/config` into the prompt. Targets covered by a `Read` deny
+rule are skipped with a comment as well. Circular includes are detected
 and skipped, nesting stops after 10 levels, and included files larger than
 40 KB are skipped with a comment. Included content counts toward the 32 KiB
 budget.
@@ -725,8 +727,9 @@ first match wins, in this order:
 ```
 
 `skills.urls` is global-only (see above); `skills.paths` from a project file
-is merged with the global list. `--bare` skips the project skill directories
-(step 1); global, configured and bundled skills stay.
+is merged with the global list. `--bare` skips both the project skill
+directories (step 1) and project-defined `skills.paths`; global, global
+`skills.paths`, and bundled skills stay.
 
 `.claurst/commands/*.md` files are no longer read as skills; move them to
 `.claurst/skills/`.

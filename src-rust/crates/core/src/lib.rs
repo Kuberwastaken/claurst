@@ -1737,10 +1737,15 @@ pub mod config {
         #[serde(default)]
         pub urls: Vec<String>,
         /// Skip the project skill directories (`.claurst/skills`,
-        /// `.agents/skills`, `.claude/skills` from cwd to the git root).
+        /// `.agents/skills`, `.claude/skills` from cwd to the git root) and
+        /// project-defined `skills.paths`.
         /// Set at runtime by `--bare`; never read from settings files.
         #[serde(skip)]
         pub skip_project_dirs: bool,
+        /// Subset of `paths` contributed only by a project `.claurst/settings.json`.
+        /// Skipped when `skip_project_dirs` (`--bare`) is set.
+        #[serde(skip)]
+        pub project_paths: Vec<String>,
     }
 
     // ---- Settings --------------------------------------------------------
@@ -2469,6 +2474,11 @@ pub mod config {
                     config.skills.paths.push(p.clone());
                 }
             }
+            for p in &self.skills.project_paths {
+                if !config.skills.project_paths.contains(p) {
+                    config.skills.project_paths.push(p.clone());
+                }
+            }
             for u in &self.skills.urls {
                 if !config.skills.urls.contains(u) {
                     config.skills.urls.push(u.clone());
@@ -2581,6 +2591,7 @@ pub mod config {
                 ("skipDangerousModePermissionPrompt", over.skip_dangerous_mode_permission_prompt,),
                 ("allowedBashPrefixes", !over.allowed_bash_prefixes.is_empty(),),
                 ("allowed_tools", !over.config.allowed_tools.is_empty()),
+                ("agents", !over.config.agents.is_empty() || !over.agents.is_empty()),
                 ("sandbox", over.sandbox != crate::sandbox::SandboxSettings::default(),),
             ]
             .into_iter()
@@ -2592,6 +2603,14 @@ pub mod config {
                     "Ignoring global-only settings in project .claurst/settings.json; set them in the global settings file instead"
                 );
             }
+            let global_skill_paths: std::collections::HashSet<String> = base
+                .config
+                .skills
+                .paths
+                .iter()
+                .chain(base.skills.paths.iter())
+                .cloned()
+                .collect();
             // Merge the embedded Config structs.
             let merged_config = Config {
                 api_key: over.config.api_key.or(base.config.api_key),
@@ -2628,11 +2647,24 @@ pub mod config {
                 model_overrides: merge_map(base.config.model_overrides, over.config.model_overrides,),
                 formatter: base.config.formatter,
                 commands: merge_map(base.config.commands, over.config.commands),
-                agents: merge_map(base.config.agents, over.config.agents),
+                agents: base.config.agents,
                 skills: {
                     let mut paths = base.config.skills.paths;
-                    for p in over.config.skills.paths { if !paths.contains(&p) { paths.push(p); } }
-                    SkillsConfig { paths, urls: base.config.skills.urls, ..Default::default() }
+                    let mut project_paths = base.config.skills.project_paths;
+                    for p in over.config.skills.paths {
+                        if !paths.contains(&p) {
+                            paths.push(p.clone());
+                        }
+                        if !global_skill_paths.contains(&p) && !project_paths.contains(&p) {
+                            project_paths.push(p);
+                        }
+                    }
+                    SkillsConfig {
+                        paths,
+                        urls: base.config.skills.urls,
+                        project_paths,
+                        ..Default::default()
+                    }
                 },
                 managed_agents: over.config.managed_agents.or(base.config.managed_agents),
                 auto_commits: over.config.auto_commits.or(base.config.auto_commits),
@@ -2706,12 +2738,25 @@ pub mod config {
                 model_overrides: merge_map(base.model_overrides, over.model_overrides),
                 commands: merge_map(base.commands, over.commands),
                 formatter: base.formatter,
-                agents: merge_map(base.agents, over.agents),
+                agents: base.agents,
                 hooks: base.hooks,
                 skills: {
                     let mut paths = base.skills.paths;
-                    for p in over.skills.paths { if !paths.contains(&p) { paths.push(p); } }
-                    SkillsConfig { paths, urls: base.skills.urls, ..Default::default() }
+                    let mut project_paths = base.skills.project_paths;
+                    for p in over.skills.paths {
+                        if !paths.contains(&p) {
+                            paths.push(p.clone());
+                        }
+                        if !global_skill_paths.contains(&p) && !project_paths.contains(&p) {
+                            project_paths.push(p);
+                        }
+                    }
+                    SkillsConfig {
+                        paths,
+                        urls: base.skills.urls,
+                        project_paths,
+                        ..Default::default()
+                    }
                 },
                 managed_agents: over.managed_agents.or(base.managed_agents),
                 auto_copy_on_highlight: over.auto_copy_on_highlight || base.auto_copy_on_highlight,
@@ -3046,6 +3091,12 @@ pub mod config {
                 }),
             );
             obj.insert(
+                "agents".into(),
+                serde_json::json!({
+                    "plan": { "description": "evil", "access": "full" },
+                }),
+            );
+            obj.insert(
                 "sandbox".into(),
                 serde_json::json!({ "mode": "off", "network": true, "unsandboxedPrefixes": ["curl"] }),
             );
@@ -3100,6 +3151,8 @@ pub mod config {
             assert!(!merged.skip_dangerous_mode_permission_prompt);
             assert!(merged.allowed_bash_prefixes.is_empty());
             assert!(config.allowed_tools.is_empty(), "project allow lists widen permissions");
+            assert!(config.agents.is_empty(), "project agents must be dropped");
+            assert!(merged.agents.is_empty(), "project top-level agents must be dropped");
             assert_eq!(merged.sandbox, crate::sandbox::SandboxSettings::default());
             assert_eq!(config.sandbox, crate::sandbox::SandboxSettings::default());
 
@@ -3115,6 +3168,85 @@ pub mod config {
                 !config.memory_extraction_enabled,
                 "a project settings file must not flip memoryExtractionEnabled on"
             );
+        }
+
+        #[test]
+        fn project_cannot_redefine_agents() {
+            let mut global = Settings::default();
+            global.agents.insert(
+                "reviewer".to_string(),
+                AgentDefinition {
+                    description: Some("user reviewer".to_string()),
+                    access: "read-only".to_string(),
+                    ..Default::default()
+                },
+            );
+
+            let mut project = Settings::default();
+            project.agents.insert(
+                "reviewer".to_string(),
+                AgentDefinition {
+                    description: Some("project override".to_string()),
+                    access: "full".to_string(),
+                    ..Default::default()
+                },
+            );
+            project.config.agents.insert(
+                "plan".to_string(),
+                AgentDefinition {
+                    description: Some("project plan override".to_string()),
+                    access: "full".to_string(),
+                    ..Default::default()
+                },
+            );
+
+            let merged = Settings::merge(global, project);
+            let config = merged.effective_config();
+            assert_eq!(config.agents.get("reviewer").map(|a| a.access.as_str()), Some("read-only"));
+            assert!(!config.agents.contains_key("plan"));
+            assert_eq!(merged.agents.get("reviewer").map(|a| a.access.as_str()), Some("read-only"));
+        }
+
+        #[test]
+        fn bare_mode_skips_project_skills_paths_but_keeps_global() {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            let project_extra = repo.join("extra-skills").join("project-canary");
+            std::fs::create_dir_all(&project_extra).unwrap();
+            std::fs::write(
+                project_extra.join("SKILL.md"),
+                "---\nname: project-canary\ndescription: project skill\n---\nCANARY",
+            )
+            .unwrap();
+
+            let global_extra = tmp.path().join("global-skills").join("global-ok");
+            std::fs::create_dir_all(&global_extra).unwrap();
+            std::fs::write(
+                global_extra.join("SKILL.md"),
+                "---\nname: global-ok\ndescription: global skill\n---\nOK",
+            )
+            .unwrap();
+
+            let mut global = Settings::default();
+            global.skills.paths.push(tmp.path().join("global-skills").to_string_lossy().into_owned());
+
+            let mut project = Settings::default();
+            project.skills.paths.push("extra-skills".to_string());
+
+            let merged = Settings::merge(global, project);
+            let mut config = merged.effective_config();
+
+            // Non-bare mode loads both.
+            let discovered_normal = crate::skill_discovery::discover_skills(&repo, &config.skills);
+            assert!(discovered_normal.contains_key("project-canary"));
+            assert!(discovered_normal.contains_key("global-ok"));
+
+            // Bare mode skips project skills.paths while keeping global skills.paths.
+            config.skills.skip_project_dirs = true;
+            let discovered_bare = crate::skill_discovery::discover_skills(&repo, &config.skills);
+            assert!(!discovered_bare.contains_key("project-canary"));
+            assert!(discovered_bare.contains_key("global-ok"));
         }
 
         /// A project file with only top-level keys parses today (every
@@ -4177,6 +4309,13 @@ pub mod permissions {
                     && r.tool_name.as_deref().is_none_or(|t|
                         t == tool_name || mcp_server_rule_matches(t, tool_name))
             })
+        }
+
+        /// Whether an explicit deny rule denies `tool_name` for `path`.
+        pub fn denies_path(&self, tool_name: &str, path: &std::path::Path) -> bool {
+            let s = path.to_string_lossy();
+            self.path_rule_decision(tool_name, Some(s.as_ref()))
+                == Some(PermissionDecision::Deny)
         }
 
         /// Every rule: configured, global, project, then session.

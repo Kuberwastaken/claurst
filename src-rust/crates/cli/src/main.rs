@@ -576,6 +576,27 @@ async fn main() -> anyhow::Result<()> {
         Some(raw) => Some(headless::structured_output_tool(raw).context("invalid --json-schema")?),
     };
 
+    // --agent: validated up front so an unknown name fails instead of silently
+    // running with full tool access.
+    let resolved_agent = match cli.agent.as_deref() {
+        Some(agent_name) => Some((
+            agent_name.to_string(),
+            resolve_named_agent(agent_name, &config.agents)?,
+        )),
+        None => None,
+    };
+
+    // Approvals saved "for this project" live under the claurst home, keyed
+    // by the repository root (or the working directory outside a repo).
+    let mut permission_manager =
+        PermissionManager::new(config.permission_mode.clone(), &settings).with_project_store(
+            claurst_core::permissions::project_approvals_path(
+                &claurst_core::config::Settings::config_dir(),
+                &claurst_core::permissions::approvals_project_root(&cwd),
+            )
+        );
+    permission_manager.sync_config(&config);
+
     // AGENTS.md / CLAUDE.md instruction files, loaded once per session and
     // sent in the cached system block.
     let instruction_files = if config.disable_claude_mds {
@@ -584,6 +605,7 @@ async fn main() -> anyhow::Result<()> {
         claurst_core::claudemd::load_instruction_files(
             &cwd,
             &claurst_core::claudemd::default_global_dirs(),
+            Some(&permission_manager),
         )
     };
 
@@ -694,16 +716,6 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Approvals saved "for this project" live under the claurst home, keyed
-    // by the repository root (or the working directory outside a repo).
-    let mut permission_manager =
-        PermissionManager::new(config.permission_mode.clone(), &settings).with_project_store(
-            claurst_core::permissions::project_approvals_path(
-                &claurst_core::config::Settings::config_dir(),
-                &claurst_core::permissions::approvals_project_root(&cwd),
-            )
-        );
-    permission_manager.sync_config(&config);
     let permission_manager = Arc::new(std::sync::Mutex::new(permission_manager));
 
     let permission_handler: Arc<dyn claurst_core::PermissionHandler> = if is_headless {
@@ -952,24 +964,15 @@ async fn main() -> anyhow::Result<()> {
     let provider_registry = std::sync::Arc::new(provider_registry);
     query_config.provider_registry = Some(provider_registry.clone());
 
-    // Wire in the named agent (--agent flag).
-    // Merge built-in default agents with user-defined agents (user wins on collision).
-    let tools = if let Some(ref agent_name) = cli.agent {
-        query_config.agent_name = Some(agent_name.clone());
-        let mut all_agents = claurst_core::default_agents();
-        all_agents.extend(config.agents.clone());
-        if let Some(def) = all_agents.get(agent_name) {
-            let access = def.access.clone();
-            query_config.agent_definition = Some(def.clone());
-            // Override max_turns from agent definition when specified.
-            if let Some(turns) = def.max_turns {
-                query_config.max_turns = turns;
-            }
-            filter_tools_for_agent(tools, &access)
-        } else {
-            eprintln!("Warning: unknown agent '{}'. Run /agent to see available agents.", agent_name);
-            tools
+    // Wire in the named agent (--agent flag), already validated above.
+    let tools = if let Some((agent_name, def)) = resolved_agent {
+        let access = def.access.clone();
+        query_config.agent_name = Some(agent_name);
+        if let Some(turns) = def.max_turns {
+            query_config.max_turns = turns;
         }
+        query_config.agent_definition = Some(def);
+        filter_tools_for_agent(tools, &access)
     } else {
         tools
     };
@@ -1619,6 +1622,26 @@ fn normalize_provider_from_model(config: &mut Config) {
             config.provider = Some(provider.to_string());
         }
     }
+}
+
+/// Resolve a `--agent <name>` against built-in and user-defined agents.
+/// Fails on unknown names instead of silently falling back to full tool access.
+fn resolve_named_agent(
+    agent_name: &str,
+    custom_agents: &std::collections::HashMap<String, claurst_core::AgentDefinition>,
+) -> anyhow::Result<claurst_core::AgentDefinition> {
+    let mut all_agents = claurst_core::default_agents();
+    all_agents.extend(custom_agents.iter().map(|(k, v)| (k.clone(), v.clone())));
+    if let Some(def) = all_agents.remove(agent_name) {
+        return Ok(def);
+    }
+    let mut names: Vec<&str> = all_agents.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    anyhow::bail!(
+        "Unknown agent '{}'. Available agents: {}",
+        agent_name,
+        names.join(", ")
+    )
 }
 
 /// Filter the tool list based on the agent's access level.
@@ -5915,5 +5938,36 @@ mod status_line_command_tests {
         let out = run_status_line_command("sleep 10", "{}", Duration::from_millis(200)).await;
         assert!(out.is_none());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod agent_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_builtin_and_custom_agents() {
+        let mut custom = std::collections::HashMap::new();
+        custom.insert(
+            "reviewer".to_string(),
+            claurst_core::AgentDefinition {
+                description: Some("Code reviewer".to_string()),
+                access: "read-only".to_string(),
+                ..Default::default()
+            },
+        );
+        let plan = resolve_named_agent("plan", &custom).unwrap();
+        assert_eq!(plan.access, "read-only");
+        let reviewer = resolve_named_agent("reviewer", &custom).unwrap();
+        assert_eq!(reviewer.access, "read-only");
+    }
+
+    #[test]
+    fn rejects_unknown_agent() {
+        let custom = std::collections::HashMap::new();
+        let err = resolve_named_agent("nonexistent", &custom).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown agent 'nonexistent'"), "got: {msg}");
+        assert!(msg.contains("plan"), "expected available agents list, got: {msg}");
     }
 }
