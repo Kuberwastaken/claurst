@@ -100,10 +100,10 @@ impl MinimaxProvider {
         if !request.stop_sequences.is_empty() {
             builder = builder.stop_sequences(request.stop_sequences.clone());
         }
-        // Flash always thinks; never forward an Anthropic token budget or
+        // M4 and Flash always think; never forward an Anthropic token budget or
         // disabled thinking. M3 remains opt-in, and legacy/custom IDs retain
         // their existing behavior.
-        if request.model.eq_ignore_ascii_case("MiniMax-M3.1-Flash") {
+        if crate::effort_support::minimax_supports_effort(&request.model) {
             builder = builder.thinking(ThinkingConfig::adaptive());
             if let Some(effort) = request.provider_options.get("effort").and_then(Value::as_str) {
                 if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {

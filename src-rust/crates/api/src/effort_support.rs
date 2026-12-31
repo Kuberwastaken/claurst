@@ -24,6 +24,11 @@ use regex::Regex;
 /// declares one (`... ?? "@ai-sdk/openai-compatible"`).
 const DEFAULT_NPM: &str = "@ai-sdk/openai-compatible";
 
+/// Native MiniMax models with mandatory adaptive thinking and configurable effort.
+pub fn minimax_supports_effort(model: &str) -> bool {
+    model.eq_ignore_ascii_case("MiniMax-M4") || model.eq_ignore_ascii_case("MiniMax-M3.1-Flash")
+}
+
 /// The reasoning-effort tiers a model exposes, ascending (weakest→strongest),
 /// exactly as opencode's `variants()` would — with **no** `Ultracode` appended
 /// and **no** claurst base augmentation.
@@ -41,10 +46,10 @@ pub fn variant_ladder(
     model: &str,
     registry: Option<&ModelRegistry>,
 ) -> Vec<EffortLevel> {
-    // Native MiniMax Flash has tunable adaptive thinking even before the
+    // Native MiniMax M4 and Flash have tunable adaptive thinking even before the
     // catalog refresh includes it. This is a transport capability, not a
     // curated model list; keep other providers and custom IDs catalog-driven.
-    if provider == "minimax" && bare_model(model).eq_ignore_ascii_case("MiniMax-M3.1-Flash") {
+    if provider == "minimax" && minimax_supports_effort(bare_model(model)) {
         use EffortLevel::*;
         return vec![Low, Medium, High, XHigh, Max];
     }

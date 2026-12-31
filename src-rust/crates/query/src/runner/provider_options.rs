@@ -166,7 +166,7 @@ pub(crate) fn build_provider_options(
     // The MiniMax adapter accepts Flash's five native effort values. Keep the
     // absent effort absent (the API defaults to max), and preserve higher rungs
     // instead of collapsing them through the generic OpenAI mapping.
-    if provider_id == "minimax" && model_id == "minimax-m3.1-flash" {
+    if provider_id == "minimax" && claurst_api::effort_support::minimax_supports_effort(&model_id) {
         if let Some(level) = effort_level {
             use claurst_core::effort::EffortLevel;
             let effort = match level {

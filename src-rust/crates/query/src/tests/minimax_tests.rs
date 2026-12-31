@@ -193,6 +193,20 @@ async fn minimax_flash_efforts_reach_http_from_saved_config() {
 }
 
 #[tokio::test]
+async fn minimax_m4_effort_reaches_native_messages() {
+    use EffortLevel::*;
+    assert_eq!(
+        claurst_api::variant_ladder("minimax", "MiniMax-M4", Option::None),
+        vec![Low, Medium, High, XHigh, Max]
+    );
+    for effort in ["low", "medium", "high", "xhigh", "max"] {
+        let body = capture_minimax_query(Some("MiniMax-M4"), Some(effort)).await;
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(body["output_config"], json!({"effort": effort}));
+    }
+}
+
+#[tokio::test]
 async fn minimax_legacy_custom_and_catalog_default_http_are_unchanged() {
     for model in [
         Some("MiniMax-M3"),
