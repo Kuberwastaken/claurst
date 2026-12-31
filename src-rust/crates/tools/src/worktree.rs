@@ -223,9 +223,13 @@ impl Tool for EnterWorktreeTool {
                              and never executed. Re-create the worktree without it, or run a safer command.",
                             cmd
                         )
-                    } else if let Err(e) = ctx.check_permission(
-                        self.name(),
+                    } else if let Err(e) = ctx.check_permission_for_path(
+                        // The hook runs a shell command, so it must be gated
+                        // under Bash with the command as the rule path rather
+                        // than inheriting an EnterWorktree allow rule.
+                        claurst_core::constants::TOOL_NAME_BASH,
                         &format!("Run post-create command in the new worktree: {}", cmd),
+                        std::path::PathBuf::from(&cmd),
                         false,
                     ) {
                         format!("\nPost-create command '{}' was not run: {}", cmd, e)
@@ -557,6 +561,55 @@ mod tests {
             result.content
         );
         assert!(!marker.exists(), "denied post-create command must NOT run");
+        reset_session().await;
+    }
+    struct RecordingDenyHandler {
+        seen: Arc<std::sync::Mutex<Option<(String, Option<String>, bool)>>>,
+    }
+
+    impl PermissionHandler for RecordingDenyHandler {
+        fn check_permission(&self, request: &PermissionRequest) -> PermissionDecision {
+            if request.description.contains("post-create command") {
+                *self.seen.lock().unwrap() = Some((
+                    request.tool_name.clone(),
+                    request.path.clone(),
+                    request.is_read_only,
+                ));
+                PermissionDecision::Ask { reason: "denied in test".to_string() }
+            } else {
+                PermissionDecision::Allow
+            }
+        }
+        fn request_permission(&self, request: &PermissionRequest) -> PermissionDecision {
+            self.check_permission(request)
+        }
+    }
+
+    /// post_create_command must be checked as a Bash command (with the command
+    /// as the rule path), not under EnterWorktree's own permission rules.
+    #[tokio::test]
+    async fn worktree_post_create_command_uses_bash_permission() {
+        reset_session().await;
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path()).await;
+
+        let marker = tmp.path().join("recorded_ran");
+        let cmd = format!("touch {}", marker.display());
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let mut ctx = allow_all_context(tmp.path().to_path_buf());
+        ctx.permission_handler = Arc::new(RecordingDenyHandler { seen: seen.clone() });
+
+        let result = EnterWorktreeTool
+            .execute(json!({ "post_create_command": cmd }), &ctx)
+            .await;
+
+        assert!(!result.is_error, "worktree creation should still succeed");
+        assert!(result.content.contains("was not run"), "{}", result.content);
+        assert!(!marker.exists(), "denied post-create command must NOT run");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(("Bash".to_string(), Some(cmd), false))
+        );
         reset_session().await;
     }
 }
