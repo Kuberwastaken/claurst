@@ -218,18 +218,23 @@ impl Tool for PowerShellTool {
         let timeout_ms = params.timeout.min(600_000);
         let timeout_dur = Duration::from_millis(timeout_ms);
 
-        let mut child = match Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .args(&args)
             .arg(&params.command)
             .current_dir(&ctx.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
-            .spawn()
-        {
+            // A cancelled call (Esc, a stopped agent) drops this future: the
+            // process and its children must not keep running unobserved.
+            .kill_on_drop(true);
+        crate::pty_bash::isolate_process_group(&mut command);
+        let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("Failed to spawn PowerShell: {}", e)),
         };
+        let mut tree_guard = crate::pty_bash::ChildTreeGuard::new(child.id());
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -257,6 +262,7 @@ impl Tool for PowerShellTool {
 
         match result {
             Ok((stdout_lines, stderr_lines, status)) => {
+                tree_guard.disarm();
                 let exit_code = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
                 let mut output = stdout_lines.join("\n");
                 if !stderr_lines.is_empty() {
@@ -278,6 +284,7 @@ impl Tool for PowerShellTool {
                 }
             }
             Err(_) => {
+                tree_guard.kill_now();
                 let _ = child.kill().await;
                 ToolResult::error(format!("PowerShell command timed out after {}ms", timeout_ms))
             }

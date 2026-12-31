@@ -33,12 +33,21 @@ use tracing::debug;
 // ---------------------------------------------------------------------------
 
 struct ReplSession {
-    // We hold the Child handle so that the process is not killed when the
-    // session is dropped.  We don't read from it directly after spawn.
+    // The session owns the interpreter: it is spawned with `kill_on_drop`
+    // and its process group is killed when the session is dropped (removed
+    // from the registry after an error or a cut-off call).
     #[allow(dead_code)]
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// A call is (or was) between sending code and reading its sentinel.
+    /// Still set when the next call starts means the previous call was
+    /// dropped mid-read (cancelled): its output is still in the pipe, so the
+    /// session is replaced instead of handing that stale output to the
+    /// next call.
+    busy: bool,
+    #[allow(dead_code)]
+    tree: crate::pty_bash::ChildTreeGuard,
 }
 
 /// Key: (session_id, language)
@@ -101,22 +110,33 @@ async fn get_or_spawn_session(
 ) -> Result<Arc<Mutex<ReplSession>>, String> {
     let key = (session_id.to_string(), language.to_string());
 
-    // Fast path: session already exists
-    if let Some(entry) = REPL_SESSIONS.get(&key) {
-        return Ok(entry.clone());
+    // Fast path: session already exists (and is not left over from a call
+    // that was cut off mid-read).
+    let existing = REPL_SESSIONS.get(&key).map(|entry| entry.clone());
+    if let Some(session) = existing {
+        if !session.lock().await.busy {
+            return Ok(session);
+        }
+        debug!(session_id, language, "Replacing a REPL session left busy by a cancelled call");
+        REPL_SESSIONS.remove(&key);
     }
 
     // Spawn a new interpreter
     let (cmd, args) = interpreter_for(language)
         .ok_or_else(|| format!("Unsupported language: {}", language))?;
 
-    let mut child = tokio::process::Command::new(cmd)
+    let mut command = tokio::process::Command::new(cmd);
+    command
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::pty_bash::isolate_process_group(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("Failed to spawn '{}': {}", cmd, e))?;
+    let tree = crate::pty_bash::ChildTreeGuard::new(child.id());
 
     let stdin = child.stdin.take().ok_or("No stdin")?;
     let stdout = child.stdout.take().ok_or("No stdout")?;
@@ -125,6 +145,8 @@ async fn get_or_spawn_session(
         child,
         stdin,
         stdout: BufReader::new(stdout),
+        busy: false,
+        tree,
     }));
 
     REPL_SESSIONS.insert(key, session.clone());
@@ -140,6 +162,7 @@ async fn run_in_session(
     let wrapped = wrap_code(language, code);
 
     let mut guard = session.lock().await;
+    guard.busy = true;
     guard
         .stdin
         .write_all(wrapped.as_bytes())
@@ -173,6 +196,7 @@ async fn run_in_session(
             Ok(Ok(_)) => {
                 let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
                 if trimmed == SENTINEL {
+                    guard.busy = false;
                     break;
                 }
                 // Strip the Python `>>>` / `...` prompts that -i mode emits
@@ -390,6 +414,30 @@ mod tests {
                 .is_none(),
             "no REPL session must be spawned when permission is denied"
         );
+    }
+
+    /// A REPL call cut off mid-read (its future dropped: cancelled) must not
+    /// hand its late output to the next call: the session is replaced.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_off_call_does_not_leak_output_into_the_next() {
+        let ctx = ctx_with(Arc::new(AllowHandler), "repl-cutoff-test");
+        let cut = tokio::time::timeout(
+            Duration::from_millis(300),
+            ReplTool.execute(
+                json!({ "language": "bash", "code": "sleep 1; echo late-output" }),
+                &ctx,
+            ),
+        )
+        .await;
+        assert!(cut.is_err(), "the first call was cut off");
+        tokio::time::sleep(Duration::from_millis(1200)).await; // its output lands
+        let result = ReplTool
+            .execute(json!({ "language": "bash", "code": "echo fresh-output" }), &ctx)
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(result.content.trim(), "fresh-output", "no stale output: {:?}", result.content);
+        REPL_SESSIONS.remove(&("repl-cutoff-test".to_string(), "bash".to_string()));
     }
 
     #[tokio::test]

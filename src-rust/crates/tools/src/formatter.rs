@@ -40,14 +40,78 @@ pub async fn try_format_file(path: &str, ctx: &ToolContext) {
             cmd.arg(path);
         }
 
-        // Run with a 30-second timeout; silently ignore all errors.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            cmd.output(),
-        )
-        .await;
+        // Run with a 30-second timeout; silently ignore all errors. The
+        // formatter (and anything it starts) is killed when it times out or
+        // when this future is dropped (the edit's tool call was cancelled).
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        crate::pty_bash::isolate_process_group(&mut cmd);
+        if let Ok(mut child) = cmd.spawn() {
+            let mut tree_guard = crate::pty_bash::ChildTreeGuard::new(child.id());
+            match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await {
+                Ok(_) => tree_guard.disarm(),
+                Err(_) => tree_guard.kill_now(),
+            }
+        }
 
         // Only apply the first matching formatter.
         break;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn running(marker: &str) -> Option<bool> {
+        let out = std::process::Command::new("pgrep").arg("-f").arg(marker).output().ok()?;
+        Some(!out.stdout.is_empty())
+    }
+
+    /// A formatter run whose caller is cancelled (the edit's future is
+    /// dropped) is killed with its children, not left running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_formatter_run_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::test_support::allow_all_context(dir.path().to_path_buf());
+        // `sh -c` runs the sleep as a child: the whole group must go.
+        ctx.config.formatter.insert(
+            "slow".to_string(),
+            claurst_core::config::FormatterConfig {
+                command: vec!["sh".into(), "-c".into(), "sleep 31343; true".into(), "fmt".into()],
+                extensions: vec![".fmtx".into()],
+                disabled: false,
+            },
+        );
+        let file = dir.path().join("a.fmtx");
+        std::fs::write(&file, "x").unwrap();
+        let path = file.display().to_string();
+        let task = tokio::spawn(async move { try_format_file(&path, &ctx).await });
+        let mut started = false;
+        for _ in 0..100 {
+            if running("sleep 31343") == Some(true) {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if running("sleep 31343").is_none() {
+            return; // no pgrep here
+        }
+        assert!(started, "the formatter ran");
+        task.abort();
+        let _ = task.await;
+        let mut gone = false;
+        for _ in 0..100 {
+            if running("sleep 31343") == Some(false) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone, "the cancelled formatter and its child were killed");
     }
 }

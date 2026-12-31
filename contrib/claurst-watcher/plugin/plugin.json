@@ -1,0 +1,7 @@
+{
+  "name": "claurst-watcher",
+  "version": "1.0.0",
+  "description": "Read-only activity log for claurst sessions: appends one JSON line per hook event (session start, tool calls, sub-agent and session stops) for the claurst watcher web page.",
+  "license": "MIT",
+  "keywords": ["monitoring", "hooks"]
+}

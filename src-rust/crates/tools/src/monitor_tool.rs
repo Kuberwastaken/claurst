@@ -13,6 +13,81 @@ use serde_json::{json, Value};
 
 pub struct MonitorTool;
 
+/// What [`stop_agent_or_task`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// It was running and has been told to stop; the text says what.
+    Stopped(String),
+    /// It exists but is not running any more; the text says why.
+    NotRunning(String),
+    /// No agent or task has that id.
+    NotFound,
+}
+
+/// Stop the sub-agent or background task `id`: the one stop path TaskStop
+/// and `monitor cancel` share. A live agent (sync, background, team member,
+/// resumed) is stopped through its registry cancel token, which also stops
+/// the agents it started and nothing else; a background task (a shell
+/// command, or the monitor entry of a background agent) is cancelled in the
+/// task registry (its token, or a signal to a legacy pid-only task) and
+/// marked cancelled, so no completion wake-up follows.
+pub fn stop_agent_or_task(id: &str) -> StopOutcome {
+    let agents = claurst_core::agent_registry::global_agent_registry();
+    let agent = agents.get(id);
+    let task = global_registry().get(id);
+    let agent_live = agent.as_ref().is_some_and(|e| !e.status.is_terminal());
+    let task_live = task.as_ref().is_some_and(|t| matches!(t.status, TaskStatus::Running));
+    // A live agent without a stop token (none attached yet) cannot be
+    // stopped through the registry.
+    let agent_stopped = agent_live && agents.cancel(id);
+    if task_live {
+        if let Some(t) = &task {
+            // Owned tasks use their token to kill the complete process
+            // group before reaping it. PID fallback is only for legacy
+            // tasks without a cancellation loop.
+            if let Some(pid) = t.pid.filter(|_| t.cancel_token.is_none()) {
+                // On Windows use taskkill; on Unix send SIGTERM.
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .output();
+                }
+                #[cfg(unix)]
+                {
+                    use std::process::Command;
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .output();
+                }
+            }
+        }
+        // Signal the task's cancellation token (if any) and mark it
+        // Cancelled. For an in-process background agent this is the same
+        // token as its registry entry's (issue #219); the pid-kill above
+        // covers external OS child processes.
+        global_registry().cancel(id);
+    }
+    match (agent, task) {
+        (Some(e), _) if agent_stopped => {
+            StopOutcome::Stopped(format!("Stopping agent {} ({}).", e.name, e.id))
+        }
+        (Some(e), _) if agent_live && !task_live => StopOutcome::NotRunning(format!(
+            "Agent {} ({}) cannot be stopped yet (it has no stop handle); try again.",
+            e.name, e.id
+        )),
+        (_, Some(_)) if task_live => StopOutcome::Stopped(format!("Task {} cancelled.", id)),
+        (Some(e), _) => StopOutcome::NotRunning(format!(
+            "Agent {} ({}) has already ended (status: {}).",
+            e.name, e.id, e.status
+        )),
+        (None, Some(t)) => {
+            StopOutcome::NotRunning(format!("Task {} is not running (status: {})", id, t.status))
+        }
+        (None, None) => StopOutcome::NotFound,
+    }
+}
+
 #[derive(Deserialize)]
 struct MonitorInput {
     #[serde(default)]
@@ -138,43 +213,13 @@ impl Tool for MonitorTool {
                     Some(id) => id,
                     None => return ToolResult::error("task_id required for cancel action"),
                 };
-                match global_registry().get(&id) {
-                    None => ToolResult::error(format!("Task {} not found", id)),
-                    Some(t) => {
-                        if let TaskStatus::Running = t.status {
-                            // Owned tasks use their token to kill the complete
-                            // process group before reaping it. PID fallback is
-                            // only for legacy tasks without a cancellation loop.
-                            if let Some(pid) = t.pid.filter(|_| t.cancel_token.is_none()) {
-                                // On Windows use taskkill; on Unix send SIGTERM.
-                                #[cfg(windows)]
-                                {
-                                    let _ = std::process::Command::new("taskkill")
-                                        .args(["/PID", &pid.to_string(), "/F"])
-                                        .output();
-                                }
-                                #[cfg(unix)]
-                                {
-                                    use std::process::Command;
-                                    let _ = Command::new("kill")
-                                        .args(["-TERM", &pid.to_string()])
-                                        .output();
-                                }
-                            }
-                            // Signal the task's cancellation token (if any) and
-                            // mark it Cancelled. For an in-process background
-                            // agent this is what actually stops the running loop
-                            // (issue #219); the pid-kill above covers external
-                            // OS child processes.
-                            global_registry().cancel(&id);
-                            ToolResult::success(format!("Task {} cancelled.", id))
-                        } else {
-                            ToolResult::error(format!(
-                                "Task {} is not running (status: {})",
-                                id, t.status
-                            ))
-                        }
-                    }
+                // The same stop path as TaskStop (agents through their
+                // registry cancel token, background tasks in the task
+                // registry).
+                match stop_agent_or_task(&id) {
+                    StopOutcome::Stopped(text) => ToolResult::success(text),
+                    StopOutcome::NotRunning(text) => ToolResult::error(text),
+                    StopOutcome::NotFound => ToolResult::error(format!("Task {} not found", id)),
                 }
             }
         }

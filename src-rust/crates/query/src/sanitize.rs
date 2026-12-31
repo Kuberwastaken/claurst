@@ -170,8 +170,17 @@ fn answer_user_message(following: &Message, tool_use_ids: &[String]) -> Message 
         }
     }
 
+    // The Anthropic API requires the tool_result blocks to come first in the
+    // answering user message, before any text (a message typed or a note
+    // appended after a cut-off call would otherwise precede the synthesized
+    // result and the request would be rejected with HTTP 400).
+    let (mut ordered, rest): (Vec<ContentBlock>, Vec<ContentBlock>) = kept
+        .into_iter()
+        .partition(|b| matches!(b, ContentBlock::ToolResult { .. }));
+    ordered.extend(rest);
+
     let mut answered_msg = following.clone();
-    answered_msg.content = MessageContent::Blocks(kept);
+    answered_msg.content = MessageContent::Blocks(ordered);
     answered_msg
 }
 
@@ -419,6 +428,11 @@ mod tests {
             assert!(blocks
                 .iter()
                 .any(|b| matches!(b, ContentBlock::ToolResult { .. })));
+            // The Anthropic API wants the tool_result first, text after.
+            assert!(
+                matches!(blocks.first(), Some(ContentBlock::ToolResult { .. })),
+                "tool_result must come first: {blocks:?}"
+            );
         } else {
             panic!("expected user blocks");
         }

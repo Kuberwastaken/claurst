@@ -168,7 +168,9 @@ pub fn default_bindings() -> Vec<ParsedBinding> {
         // ("ctrl+d", "exit", KeyContext::Global), // Handled directly in handle_key_event for two-press confirmation
         ("ctrl+l", "redraw", KeyContext::Global),
         ("ctrl+r", "historySearch", KeyContext::Global),
-        ("ctrl+b", "createBranch", KeyContext::Global),
+        // Move the agent or command the main turn waits on to the
+        // background (it keeps running; the turn continues).
+        ("ctrl+b", "runInBackground", KeyContext::Global),
         ("alt+h", "openHelp", KeyContext::Global),
 
         // ========== CHAT / INPUT CONTEXT ==========
@@ -259,6 +261,9 @@ pub fn default_bindings() -> Vec<ParsedBinding> {
         // its normal typing meaning (a bare `v` on an empty prompt would
         // otherwise swallow the first character of words like "verify").
         ("ctrl+x v", "enterSelection", KeyContext::Chat),
+
+        // Stop every running background agent (pressed twice within 3 s).
+        ("ctrl+x ctrl+k", "stopAllAgents", KeyContext::Chat),
 
         // Scrolling
         ("pageup", "scrollUp", KeyContext::Chat),

@@ -515,6 +515,41 @@ use crate::session_browser::SessionBrowserMode;
         assert!(app.config.auto_poke_enabled);
     }
 
+    /// MAX TURNS (12/02): `/turns off` removes the cap (u32::MAX = unlimited),
+    /// `/turns` shows "unlimited", finite values work as before.
+    #[test]
+    fn turns_off_is_unlimited_and_finite_caps_are_unchanged() {
+        let mut app = make_app();
+        assert!(app.intercept_slash_command_with_args("turns", ""));
+        assert_eq!(app.status_message.as_deref(), Some("Max turns: unlimited (built-in default)."));
+        // Review finding 8: the cap in force and its source.
+        app.turn_cap_base = (50, "--max-turns".to_string());
+        assert!(app.intercept_slash_command_with_args("turns", ""));
+        assert_eq!(app.status_message.as_deref(), Some("Max turns: 50 (--max-turns)."));
+        assert!(app.intercept_slash_command_with_args("turns", "off"));
+        assert_eq!(app.max_turns_override, Some(u32::MAX));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Max turns off: unlimited for this session.")
+        );
+        assert!(app.intercept_slash_command_with_args("turns", ""));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Max turns: unlimited for this session (session override; otherwise 50 from --max-turns).")
+        );
+        assert!(app.intercept_slash_command_with_args("turns", "25"));
+        assert_eq!(app.max_turns_override, Some(25));
+        assert_eq!(app.status_message.as_deref(), Some("Max turns set to 25 for this session."));
+        assert!(app.intercept_slash_command_with_args("turns", "4294967295"));
+        assert_eq!(app.max_turns_override, Some(u32::MAX));
+        assert_eq!(app.status_message.as_deref(), Some("Max turns set to unlimited for this session."));
+        assert!(app.intercept_slash_command_with_args("turns", "unlimited"));
+        assert_eq!(app.max_turns_override, Some(u32::MAX));
+        assert!(app.intercept_slash_command_with_args("turns", "0"));
+        assert_eq!(app.max_turns_override, Some(u32::MAX), "invalid input changes nothing");
+        assert!(app.status_message.as_deref().unwrap_or_default().starts_with("Usage: /turns"));
+    }
+
     #[tokio::test]
     async fn test_check_auto_poke_disabled_does_not_queue() {
         let _lock = SESSION_HOME_LOCK.lock().await;

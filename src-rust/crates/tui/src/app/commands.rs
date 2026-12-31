@@ -63,7 +63,11 @@ pub(super) const PROMPT_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("stats", "Open token and cost stats"),
     ("survey", "Open session feedback survey"),
     ("theme", "Open the theme picker"),
-    ("turns", "Set the max turn limit for this session, e.g. /turns 25, or /turns off for a 1000-turn ceiling"),
+    ("now", "In an agent's view: /now <message> sends it now, interrupting its turn (the same as Ctrl+Enter)"),
+    ("tasklist", "Show the team task list (the same as Ctrl+T); runs at once, also mid-turn"),
+    ("stopall", "Stop all background agents; type it twice to confirm (the same as Ctrl+X Ctrl+K)"),
+    ("bg", "Move the running foreground agent or command to the background (the same as Ctrl+B)"),
+    ("turns", "Set the max turn limit for this session, e.g. /turns 25, or /turns off for no limit (the default)"),
     ("ultrareview", "Run an exhaustive multi-dimensional code review"),
     ("update", "Check for updates and upgrade to the latest version"),
     ("upgrade", "Check for updates and upgrade to the latest version"),
@@ -82,7 +86,8 @@ pub(super) fn help_command_category(name: &str) -> &'static str {
         | "cc-statusline" => {
             "Workspace"
         }
-        "agent" | "agents" | "memory" | "plugin" | "poke" | "survey" | "turns" => "Tools",
+        "agent" | "agents" | "memory" | "plugin" | "poke" | "survey" | "turns" | "tasklist"
+        | "stopall" | "bg" => "Tools",
         "session" | "sessions" | "resume" | "rename" | "fork" | "clear" | "new" | "move" | "compact"
         | "quit" | "exit" => "Session",
         _ => "Commands",
@@ -101,9 +106,9 @@ pub(super) fn help_overlay_entries() -> Vec<HelpEntry> {
         .collect()
 }
 
-/// Turn cap applied by `/turns off`. Deliberately finite so a runaway loop
-/// still terminates (and still gets its degradation summary turn).
-const TURNS_OFF_CEILING: u32 = 1000;
+/// Turn cap applied by `/turns off`: no limit (`u32::MAX` means unlimited;
+/// the loop's counter saturates, so a run can go on indefinitely).
+const TURNS_OFF_CEILING: u32 = claurst_core::constants::UNLIMITED_TURNS;
 
 impl App {
     /// Handle `/yolo [on|off]`. Toggles YOLO mode (bypass all permission
@@ -224,24 +229,29 @@ impl App {
         if cmd == "turns" {
             let args = args.trim();
             if args.is_empty() {
+                // The cap actually in force, and where it comes from.
+                let (base, source) = &self.turn_cap_base;
+                let base = claurst_core::constants::format_turn_cap(*base);
                 let msg = match self.max_turns_override {
                     Some(TURNS_OFF_CEILING) => format!(
-                        "Max turns: off (ceiling of {} turns) for this session.",
-                        TURNS_OFF_CEILING
+                        "Max turns: unlimited for this session (session override; otherwise {base} from {source})."
                     ),
-                    Some(n) => format!("Max turns: {} (session override).", n),
-                    None => "Max turns: using config/agent default.".to_string(),
+                    Some(n) => format!(
+                        "Max turns: {n} (session override; otherwise {base} from {source})."
+                    ),
+                    None => format!("Max turns: {base} ({source})."),
                 };
                 self.status_message = Some(msg);
-            } else if args == "off" || args == "disable" {
+            } else if matches!(args, "off" | "disable" | "unlimited" | "none") {
                 self.max_turns_override = Some(TURNS_OFF_CEILING);
-                self.status_message = Some(format!(
-                    "Max turns off (ceiling of {} turns) for this session.",
-                    TURNS_OFF_CEILING
-                ));
+                self.status_message =
+                    Some("Max turns off: unlimited for this session.".to_string());
             } else if let Some(n) = args.parse::<u32>().ok().filter(|&n| n > 0) {
                 self.max_turns_override = Some(n);
-                self.status_message = Some(format!("Max turns set to {} for this session.", n));
+                self.status_message = Some(format!(
+                    "Max turns set to {} for this session.",
+                    claurst_core::constants::format_turn_cap(n)
+                ));
             } else {
                 self.status_message = Some(
                     "Usage: /turns <positive number> | off | (blank to show current).".to_string(),
@@ -333,6 +343,21 @@ impl App {
                 self.open_agents_menu();
                 true
             }
+            // Claude Code's /tasks: the live agent list (not a model prompt).
+            "tasks" | "bashes" => {
+                self.open_agent_tasks();
+                true
+            }
+            "tasklist" | "team-tasks" | "stopall" | "bg" => {
+                self.run_immediate_slash_command(&format!("/{cmd}"))
+            }
+            // `/now <message>` is handled by an agent's view itself.
+            "now" => {
+                self.status_message = Some(
+                    "/now <message> works in an agent's view (open one from the panel or /tasks)".to_string(),
+                );
+                true
+            }
             "diff" | "review" => {
                 let root = self.project_root();
                 self.diff_viewer.open(&root);
@@ -401,6 +426,7 @@ impl App {
             "new" => true,
             "clear" => {
                 self.messages.clear();
+                self.messages_replaced();
                 self.system_annotations.clear();
                 self.display_messages.clear();
                 self.streaming_text.clear();
