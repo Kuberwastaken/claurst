@@ -5862,6 +5862,7 @@ mod bare_mode_tests {
                     kind: HookType::Command,
                     command: "echo untrusted".to_string(),
                     timeout: None,
+                    on_error: None,
                     plugin: None,
                 }],
             }],

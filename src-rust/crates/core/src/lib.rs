@@ -735,6 +735,20 @@ pub mod config {
         Command,
     }
 
+    /// What a hook's own failure means for the event it guards: a spawn
+    /// error, a timeout or an exit code other than 0 and 2 (#541).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+    #[serde(rename_all = "lowercase")]
+    pub enum HookOnError {
+        /// Log the failure and ignore it; the event proceeds as if the hook
+        /// had not answered (the default).
+        #[default]
+        Ignore,
+        /// Treat the failure as a `deny` decision whose reason describes the
+        /// failure, so blocking events (`PreToolUse`, ...) block the call.
+        Deny,
+    }
+
     /// One hook: a shell command that receives the event JSON on stdin.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     pub struct HookCommand {
@@ -745,6 +759,17 @@ pub mod config {
         /// Seconds before the hook is killed (default 60; `0` means the default).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub timeout: Option<u64>,
+        /// What to do when the hook itself fails to run. Absent or `"ignore"`
+        /// keeps failures non-blocking; `"deny"` turns a failed start, a
+        /// timeout or an unexpected exit code into a deny decision. Also
+        /// accepted as `on_error`.
+        #[serde(
+            default,
+            rename = "onError",
+            alias = "on_error",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub on_error: Option<HookOnError>,
         /// The plugin that registered this hook; `None` for settings hooks.
         /// Never read from settings.
         #[serde(skip)]
@@ -3072,6 +3097,7 @@ pub mod config {
                         kind: HookType::Command,
                         command: "global-hook".to_string(),
                         timeout: None,
+                        on_error: None,
                         plugin: None,
                     }],
                 }],
@@ -4346,12 +4372,14 @@ pub mod permissions {
         /// Evaluation order:
         /// 1. Check deny rules → if any matched, Deny (in every mode).
         /// 2. BypassPermissions → Allow.
-        /// 3. Check allow rules → if any matched, Allow. For a shell tool
+        /// 3. Plan mode → Allow reads; deny everything else. Checked before
+        ///    allow rules so an allow rule cannot permit what plan mode
+        ///    refuses (#541).
+        /// 4. Check allow rules → if any matched, Allow. For a shell tool
         ///    `path` is the command line and rules match per simple command
         ///    (see `shell_rule_decision`).
-        /// 4. AcceptEdits → Allow edits and writes (Edit, Write, NotebookEdit,
+        /// 5. AcceptEdits → Allow edits and writes (Edit, Write, NotebookEdit,
         ///    BatchEdit, ApplyPatch) to targets inside the workspace roots.
-        /// 5. Plan mode → Allow reads; deny everything else.
         /// 6. Default → derive from tool danger level.
         pub fn evaluate(
             &self,
@@ -4372,19 +4400,14 @@ pub mod permissions {
                 _ => self.path_rule_decision(tool_name, path),
             };
 
-            // Step 2 — a deny rule holds in every mode, bypass included.
+            // Step 1 — a deny rule holds in every mode, bypass included.
             if explicit == Some(PermissionDecision::Deny) {
                 return PermissionDecision::Deny;
             }
 
-            // Step 1 — bypass everything else.
+            // Step 2 — bypass everything else.
             if self.mode == PermissionMode::BypassPermissions {
                 return PermissionDecision::Allow;
-            }
-
-            // Step 3 — an allow rule.
-            if let Some(decision) = explicit {
-                return decision;
             }
 
             let level = match PermissionLevel::for_tool(tool_name) {
@@ -4397,6 +4420,22 @@ pub mod permissions {
                 }
                 other => other,
             };
+
+            // Step 3 — Plan mode: reads only. Checked before allow rules so a
+            // standing allow rule cannot turn planning into a writing mode
+            // (#541): whatever normal work allowed, plan mode stays read-only.
+            if self.mode == PermissionMode::Plan {
+                return match level {
+                    PermissionLevel::Read => PermissionDecision::Allow,
+                    _ => PermissionDecision::Deny,
+                };
+            }
+
+            // Step 4 — an allow rule.
+            if let Some(decision) = explicit {
+                return decision;
+            }
+
             let read_in_workspace = path.is_some_and(|target| {
                 is_path_within_allowed_roots(target, working_dir, allowed_roots)
             });
@@ -4406,7 +4445,7 @@ pub mod permissions {
                 _ => false,
             };
 
-            // Step 4 — AcceptEdits: auto-allow file edits and writes whose
+            // Step 5 — AcceptEdits: auto-allow file edits and writes whose
             // target lies inside the workspace roots. Writes outside the
             // workspace, and everything else, keep the normal checks.
             if self.mode == PermissionMode::AcceptEdits
@@ -4416,14 +4455,6 @@ pub mod permissions {
                 })
             {
                 return PermissionDecision::Allow;
-            }
-
-            // Step 5 — Plan mode: reads only
-            if self.mode == PermissionMode::Plan {
-                return match level {
-                    PermissionLevel::Read => PermissionDecision::Allow,
-                    _ => PermissionDecision::Deny,
-                };
             }
 
             // Step 6 — Default / remaining AcceptEdits behavior.
@@ -4886,6 +4917,75 @@ pub mod permissions {
             assert_eq!(
                 m.evaluate("Read", "read file", Some("/tmp/foo"), None, &[]),
                 PermissionDecision::Allow
+            );
+        }
+
+        /// #541: plan mode is evaluated before allow rules, so a standing
+        /// allow rule (`allowed_tools`, session or saved approvals) cannot
+        /// permit a write, a command or an MCP tool while planning. Reads
+        /// keep running; deny rules still win over everything.
+        #[test]
+        fn plan_mode_beats_allow_rules() {
+            let mut m = mgr(PermissionMode::Plan);
+            for spec in [
+                "Write",
+                "Edit",
+                "BatchEdit",
+                "ApplyPatch",
+                "NotebookEdit",
+                "Bash",
+                "REPL",
+                "WebFetch",
+                "mcp__canary__canary_write",
+            ] {
+                m.add_rule(parse_rule_spec(spec, PermissionAction::Allow).unwrap());
+            }
+            for (tool, path) in [
+                ("Write", Some("/workspace/a.txt")),
+                ("Edit", Some("/workspace/a.txt")),
+                ("BatchEdit", Some("/workspace/a.txt")),
+                ("ApplyPatch", Some("/workspace/a.txt")),
+                ("NotebookEdit", Some("/workspace/a.ipynb")),
+                ("Bash", Some("touch /workspace/a.txt")),
+                ("REPL", Some("print(1 + 1)")),
+                ("WebFetch", None),
+                ("mcp__canary__canary_write", Some("/workspace/a.txt")),
+            ] {
+                assert_eq!(
+                    m.evaluate(tool, "attempt", path, None, &[]),
+                    PermissionDecision::Deny,
+                    "{tool} must stay denied in plan mode even when allowed"
+                );
+            }
+            // Reads are unaffected, with or without a rule covering them.
+            m.add_rule(parse_rule_spec("Glob", PermissionAction::Allow).unwrap());
+            for tool in ["Read", "Glob", "Grep", "LSP", "Skill"] {
+                assert_eq!(
+                    m.evaluate(tool, "look", Some("/workspace/a.txt"), None, &[]),
+                    PermissionDecision::Allow,
+                    "{tool} must keep working in plan mode"
+                );
+            }
+
+            // Session-level allowances are no different from configured ones.
+            let mut session = mgr(PermissionMode::Plan);
+            session.add_session_allow("Write");
+            assert_eq!(
+                session.evaluate("Write", "write", Some("/tmp/foo"), None, &[]),
+                PermissionDecision::Deny
+            );
+
+            // A deny rule still refuses even what plan mode would allow.
+            let mut denied = mgr(PermissionMode::Plan);
+            denied.add_rule(PermissionRule {
+                tool_name: Some("Read".to_string()),
+                path_pattern: None,
+                action: PermissionAction::Deny,
+                scope: PermissionScope::Session,
+            });
+            assert_eq!(
+                denied.evaluate("Read", "read", Some("/tmp/foo"), None, &[]),
+                PermissionDecision::Deny
             );
         }
 
@@ -5800,13 +5900,7 @@ pub mod history {
                     }
                 }
                 // Check tags
-                if s.tags
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&lower_query))
-                {
-                    return true;
-                }
-                false
+                s.tags.iter().any(|t| t.to_lowercase().contains(&lower_query))
             })
             .collect()
     }

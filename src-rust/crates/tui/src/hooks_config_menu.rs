@@ -518,6 +518,7 @@ mod tests {
             kind: HookType::Command,
             command: command.to_string(),
             timeout,
+            on_error: None,
             plugin: None,
         };
         let mut hooks = HookMap::new();

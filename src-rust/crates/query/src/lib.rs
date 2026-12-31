@@ -6245,6 +6245,7 @@ mod hook_loop_tests {
                 kind: HookType::Command,
                 command,
                 timeout: Some(10),
+                on_error: None,
                 plugin: None,
             }],
         });
@@ -6529,6 +6530,58 @@ mod hook_loop_tests {
                 .contains("Blocked by PreToolUse hook: not today"),
             "{}",
             run.history
+        );
+    }
+
+    /// #541: a PreToolUse guard with `"onError": "deny"` fails closed when
+    /// its program cannot run (here: a missing binary, exit 127 from
+    /// `sh -c`). The failure becomes the tool result instead of letting the
+    /// call through, in the main loop and inside a sub-agent alike.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pre_tool_use_on_error_deny_fails_closed() {
+        let guard = || {
+            let mut hooks = HookMap::new();
+            hooks.entry(HookEvent::PreToolUse).or_default().push(HookMatcher {
+                matcher: Some("rec_tool".into()),
+                hooks: vec![HookCommand {
+                    kind: HookType::Command,
+                    command: "/nonexistent/guard-hook".to_string(),
+                    timeout: Some(10),
+                    on_error: Some(claurst_core::config::HookOnError::Deny),
+                    plugin: None,
+                }],
+            });
+            hooks
+        };
+
+        let run = drive(
+            guard(),
+            vec![Step::Tool(r#"{"x":1}"#), Step::Text("ok")],
+            PermissionDecision::Allow,
+            false,
+        )
+        .await;
+        assert!(run.tool_inputs.is_empty(), "denied tool must not run");
+        assert!(
+            run.history
+                .contains("Blocked by PreToolUse hook: hook exited with code 127"),
+            "{}",
+            run.history
+        );
+
+        let sub = drive(
+            guard(),
+            vec![Step::Tool(r#"{"x":1}"#), Step::Text("ok")],
+            PermissionDecision::Allow,
+            true,
+        )
+        .await;
+        assert!(sub.tool_inputs.is_empty(), "a sub-agent's tool must not run either");
+        assert!(
+            sub.history
+                .contains("Blocked by PreToolUse hook: hook exited with code 127"),
+            "{}",
+            sub.history
         );
     }
 
