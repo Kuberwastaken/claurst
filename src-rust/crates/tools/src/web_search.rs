@@ -1,4 +1,4 @@
-// WebSearch tool that queries SearXNG, the Brave Search API, the Serply API, or DuckDuckGo depending on which backend is configured.
+// WebSearch tool that queries SearXNG, the Brave Search API, the Serply API, SearchApi, or DuckDuckGo depending on which backend is configured.
 //
 // Mirrors the TypeScript WebSearch tool behaviour:
 // - Accepts a query string
@@ -67,13 +67,15 @@ impl Tool for WebSearchTool {
         let num_results = params.num_results.clamp(1, 10);
         debug!(query = %params.query, num_results, "Web search");
 
-        // The tool tries SearXNG first, then Brave Search, then Serply, then DuckDuckGo as a final fallback.
+        // The tool tries SearXNG first, then Brave Search, then Serply, then SearchApi, then DuckDuckGo as a final fallback.
         if let Some(base) = std::env::var("SEARXNG_URL").ok().filter(|s| !s.is_empty()) {
             search_searxng(&params.query, num_results, &base).await
         } else if let Some(api_key) = std::env::var("BRAVE_SEARCH_API_KEY").ok().filter(|k| !k.is_empty()) {
             search_brave(&params.query, num_results, &api_key).await
         } else if let Some(api_key) = std::env::var("SERPLY_API_KEY").ok().filter(|k| !k.is_empty()) {
             search_serply(&params.query, num_results, &api_key).await
+        } else if let Some(api_key) = std::env::var("SEARCHAPI_API_KEY").ok().filter(|k| !k.is_empty()) {
+            search_searchapi(&params.query, num_results, &api_key).await
         } else {
             search_duckduckgo(&params.query, num_results).await
         }
@@ -247,6 +249,83 @@ fn format_serply_results(data: &Value, max: usize) -> String {
     }
 }
 
+/// Search using SearchApi's Google engine.
+async fn search_searchapi(query: &str, num_results: usize, api_key: &str) -> ToolResult {
+    let client = reqwest::Client::new();
+    // Google serves at most 10 results per page and no longer honours a requested count,
+    // so no `num` is sent and the list is trimmed to `num_results` locally.
+    let url = format!(
+        "https://www.searchapi.io/api/v1/search?engine=google&q={}",
+        urlencoding_simple(query)
+    );
+
+    let resp = match client
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {}", api_key))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return ToolResult::error(format!("Search request failed: {}", e)),
+    };
+
+    let status = resp.status();
+    let data: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) if status.is_success() => {
+            return ToolResult::error(format!("Failed to parse response: {}", e));
+        }
+        Err(_) => Value::Null,
+    };
+
+    // SearchApi reports failures as `{"error": "..."}`, on a non-2xx status
+    // (e.g. 401 "Invalid API key.") and occasionally on a 200.
+    let api_error = data.get("error").and_then(|e| e.as_str());
+    if !status.is_success() {
+        return ToolResult::error(match api_error {
+            Some(msg) => format!("SearchApi returned status {}: {}", status.as_u16(), msg),
+            None => format!("SearchApi returned status {}", status.as_u16()),
+        });
+    }
+    if let Some(msg) = api_error.filter(|m| *m != SEARCHAPI_NO_RESULTS) {
+        return ToolResult::error(format!("SearchApi error: {}", msg));
+    }
+
+    let results = format_searchapi_results(&data, num_results);
+    ToolResult::success(results)
+}
+
+/// The `error` SearchApi returns, with HTTP 200, when Google has no results for the query.
+const SEARCHAPI_NO_RESULTS: &str = "Google didn't return any results.";
+
+fn format_searchapi_results(data: &Value, max: usize) -> String {
+    let mut output = String::new();
+
+    if let Some(items) = data.get("organic_results").and_then(|r| r.as_array()) {
+        for (i, item) in items.iter().take(max).enumerate() {
+            let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("(No title)");
+            let url = item.get("link").and_then(|u| u.as_str()).unwrap_or("");
+            let snippet = item.get("snippet").and_then(|s| s.as_str()).unwrap_or("");
+
+            // Some links are opaque `google.com/goto?url=` redirects that resolve to the
+            // result page; `domain` names the site they lead to.
+            let url = match item.get("domain").and_then(|d| d.as_str()) {
+                Some(domain) if url.starts_with("https://www.google.com/goto?") => format!("{} ({})", url, domain),
+                _ => url.to_string(),
+            };
+
+            output.push_str(&format!("{}. **{}**\n   URL: {}\n   {}\n\n", i + 1, title, url, snippet));
+        }
+    }
+
+    if output.is_empty() {
+        "No results found.".to_string()
+    } else {
+        output
+    }
+}
+
 /// Fallback: DuckDuckGo Instant Answer API.
 /// Note: this doesn't return full search results, only instant answers.
 async fn search_duckduckgo(query: &str, num_results: usize) -> ToolResult {
@@ -386,5 +465,58 @@ mod tests {
     fn serply_reports_no_results_when_the_array_is_empty_or_absent() {
         assert_eq!(format_serply_results(&json!({"results": []}), 5), "No results found.");
         assert_eq!(format_serply_results(&json!({}), 5), "No results found.");
+    }
+
+    /// Trimmed copy of a real SearchApi Google response body.
+    fn searchapi_body() -> Value {
+        json!({
+            "search_metadata": {"status": "Success"},
+            "organic_results": [
+                {
+                    "position": 1,
+                    "title": "Rust Programming Language",
+                    "link": "https://www.rust-lang.org/",
+                    "domain": "www.rust-lang.org",
+                    "snippet": "A language empowering everyone to build reliable software."
+                },
+                {
+                    "position": 2,
+                    "title": "Rust, the New Programming Language",
+                    "link": "https://www.google.com/goto?url=CAESqgEBxCJF11lIstR7",
+                    "domain": "www.computer.org",
+                    "snippet": "An introduction to Rust."
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn searchapi_results_match_the_other_backends_format() {
+        let output = format_searchapi_results(&searchapi_body(), 10);
+        assert_eq!(
+            output,
+            "1. **Rust Programming Language**\n   URL: https://www.rust-lang.org/\n   \
+             A language empowering everyone to build reliable software.\n\n\
+             2. **Rust, the New Programming Language**\n   \
+             URL: https://www.google.com/goto?url=CAESqgEBxCJF11lIstR7 (www.computer.org)\n   \
+             An introduction to Rust.\n\n"
+        );
+    }
+
+    #[test]
+    fn searchapi_results_stop_at_the_requested_count() {
+        let output = format_searchapi_results(&searchapi_body(), 1);
+        assert!(output.contains("https://www.rust-lang.org/"));
+        assert!(!output.contains("www.computer.org"));
+    }
+
+    #[test]
+    fn searchapi_reports_no_results_when_the_array_is_empty_or_absent() {
+        assert_eq!(format_searchapi_results(&json!({"organic_results": []}), 5), "No results found.");
+        assert_eq!(
+            format_searchapi_results(&json!({"search_metadata": {"status": "Success"}}), 5),
+            "No results found."
+        );
+        assert_eq!(format_searchapi_results(&json!({"error": SEARCHAPI_NO_RESULTS}), 5), "No results found.");
     }
 }
