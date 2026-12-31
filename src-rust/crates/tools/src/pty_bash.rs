@@ -215,7 +215,40 @@ fn apply_child_env(
 #[cfg(unix)]
 fn apply_restored_env(cmd: &mut portable_pty::CommandBuilder, env_vars: &HashMap<String, String>) {
     for (k, v) in env_vars {
-        cmd.env(k, v);
+        if k == "PATH" {
+            cmd.env(k, healed_path(v, &std::env::var("PATH").unwrap_or_default()));
+        } else {
+            cmd.env(k, v);
+        }
+    }
+}
+
+/// A restored `PATH` keeps every directory the session added, but never loses
+/// the ones claurst started with: one bad `export PATH=…` would otherwise break
+/// every later command of the session ("command not found" for ls, git,
+/// cargo…), and the model rarely thinks of repairing it.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn healed_path(restored: &str, original: &str) -> String {
+    let mut dirs: Vec<&str> = restored.split(':').filter(|d| !d.is_empty()).collect();
+    for d in original.split(':').filter(|d| !d.is_empty()) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs.join(":")
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::healed_path;
+
+    #[test]
+    fn a_polluted_path_gets_the_original_directories_back() {
+        // `export PATH=/opt/tool/bin` (no $PATH) would have lost /usr/bin and /bin.
+        assert_eq!(healed_path("/opt/tool/bin", "/usr/local/bin:/usr/bin:/bin"), "/opt/tool/bin:/usr/local/bin:/usr/bin:/bin");
+        // Directories the session added stay first; nothing is duplicated.
+        assert_eq!(healed_path("/home/a/.cargo/bin:/usr/bin:/bin", "/usr/bin:/bin"), "/home/a/.cargo/bin:/usr/bin:/bin");
+        assert_eq!(healed_path("", "/usr/bin"), "/usr/bin");
     }
 }
 
