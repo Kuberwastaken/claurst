@@ -15,7 +15,7 @@
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
-use claurst_core::ps_classifier::{PsRiskLevel, classify_ps_command};
+use claurst_core::ps_classifier::{PsRiskLevel, classify_ps_command, ps_is_auto_approvable};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -152,14 +152,11 @@ impl Tool for PowerShellTool {
             }
 
             PsRiskLevel::Medium => {
-                // Only gate if the caller set require_confirmation, or if the
-                // context permission mode is Default (non-bypass, non-accept).
+                // Medium risk is not auto-approved by AcceptEdits (see
+                // ps_is_auto_approvable); it still has to pass through the
+                // permission gate so explicit deny rules cannot be bypassed.
                 let needs_gate = params.require_confirmation
-                    || matches!(
-                        ctx.permission_mode,
-                        claurst_core::config::PermissionMode::Default
-                            | claurst_core::config::PermissionMode::Plan
-                    );
+                    || !ps_is_auto_approvable(&params.command, &ctx.permission_mode);
 
                 if needs_gate {
                     let desc = format!(
@@ -172,6 +169,22 @@ impl Tool for PowerShellTool {
                         self.name(),
                         &desc,
                         &details,
+                        std::path::PathBuf::from(&params.command),
+                        false,
+                    ) {
+                        return ToolResult::error(e.to_string());
+                    }
+                } else {
+                    // Auto-approved only in bypass mode; still honour
+                    // explicit shell deny rules for this command.
+                    let desc = format!(
+                        "[{} risk] {}",
+                        risk_label(risk),
+                        params.description.as_deref().unwrap_or(&params.command)
+                    );
+                    if let Err(e) = ctx.check_permission_for_path(
+                        self.name(),
+                        &desc,
                         std::path::PathBuf::from(&params.command),
                         false,
                     ) {
@@ -282,5 +295,51 @@ impl Tool for PowerShellTool {
                 ToolResult::error(format!("PowerShell command timed out after {}ms", timeout_ms))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::context_with_handler;
+    use claurst_core::config::PermissionMode;
+    use claurst_core::permissions::{PermissionDecision, PermissionHandler, PermissionRequest};
+    use std::sync::Arc;
+
+    struct DenyAllHandler;
+
+    impl PermissionHandler for DenyAllHandler {
+        fn check_permission(&self, _request: &PermissionRequest) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+
+        fn request_permission(&self, _request: &PermissionRequest) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+    }
+
+    #[tokio::test]
+    async fn medium_risk_command_is_gated_in_accept_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx =
+            context_with_handler(dir.path().to_path_buf(), Arc::new(DenyAllHandler));
+        ctx.permission_mode = PermissionMode::AcceptEdits;
+
+        let result = PowerShellTool
+            .execute(
+                json!({ "command": "Write-Output 'hello' # remove-item" }),
+                &ctx,
+            )
+            .await;
+
+        assert!(
+            result.is_error,
+            "Medium risk bypassed the permission gate"
+        );
+        assert!(
+            result.content.contains("Permission denied"),
+            "unexpected result: {}",
+            result.content
+        );
     }
 }
