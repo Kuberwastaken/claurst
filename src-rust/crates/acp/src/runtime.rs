@@ -131,9 +131,16 @@ impl AgentRuntime {
         // AGENTS.md / CLAUDE.md instruction files and the skill listing, both
         // fixed for the session (they go in the cached system block).
         if !config.disable_claude_mds {
+            let mut instruction_permissions =
+                claurst_core::permissions::PermissionManager::new(
+                    config.permission_mode.clone(),
+                    &settings,
+                );
+            instruction_permissions.sync_config(&config);
             query_config.instruction_files = claurst_core::claudemd::load_instruction_files(
                 &working_dir,
                 &claurst_core::claudemd::default_global_dirs(),
+                Some(&instruction_permissions),
             );
         }
         let skill_registry = {
