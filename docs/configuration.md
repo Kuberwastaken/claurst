@@ -847,7 +847,8 @@ and `api_base` override the corresponding environment variables.
 | `CLAURST_SKIP_PROMPT_HISTORY` | `1`, `true` or `yes`: do not record prompts in the prompt history. |
 | `CLAURST_NO_HYPERLINKS` | `1`, `true`, `yes` or `on`: no OSC 8 hyperlinks in the TUI. |
 | `CLAURST_VOICE_ENABLED` | `1` or `true`: start with voice input enabled. |
-| `WHISPER_ENDPOINT_URL` | Speech-to-text endpoint for voice input (default OpenAI's transcription API). |
+| `CLAURST_SENSEVOICE_DIR` | Folder with `model.int8.onnx` and `tokens.txt` for [offline dictation](../README.md#offline-dictation-with-sensevoice). Requires `--features sensevoice`. Setting it disables remote transcription, including on error. |
+| `WHISPER_ENDPOINT_URL` | Speech-to-text endpoint when `CLAURST_SENSEVOICE_DIR` is unset (default OpenAI's transcription API). |
 | `CLAURST_MCP_TOKENS_DIR` | Directory for stored MCP OAuth tokens (default `<config dir>/mcp-tokens`). |
 | `CLAURST_SHARE_NO_OPEN` | Do not open the browser after `/share`. |
 | `CLAUDE_STATUS_COMMAND` | Legacy status line command, used when `statusLine` is unset. |
