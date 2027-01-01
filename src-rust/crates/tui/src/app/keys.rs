@@ -1279,12 +1279,22 @@ impl App {
             *self.selection_text.borrow_mut() = String::new();
         }
 
+        // Keep the receiver until the previous transcript has been consumed,
+        // even if the sender has already closed with a queued result.
+        let transcript_pending = self
+            .voice_event_rx
+            .as_ref()
+            .is_some_and(|rx| !rx.is_closed() || !rx.is_empty());
+
         // ---- Voice hold-to-talk (Alt+V toggles recording on/off) ----------
         if key.code == KeyCode::Char('v')
             && key.modifiers.contains(KeyModifiers::ALT)
             && self.voice_recorder.is_some()
         {
             if !self.voice_recording {
+                if transcript_pending {
+                    return false;
+                }
                 // First press: start recording.
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 self.voice_event_rx = Some(rx);
@@ -1345,7 +1355,9 @@ impl App {
             && !self.voice_recording
             && self.prompt_input.vim_mode == crate::prompt_input::VimMode::Insert
         {
-            self.handle_voice_ptt_start();
+            if !transcript_pending {
+                self.handle_voice_ptt_start();
+            }
             return false;
         }
 

@@ -122,6 +122,43 @@ cargo build --release --package claurst
 cargo build --release --package claurst --no-default-features
 ```
 
+### Offline dictation with SenseVoice
+
+On Linux, from `src-rust`, build the optional CPU backend and put both files from the
+[SenseVoice Small ONNX export](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07)
+in one folder. The first build fetches native sherpa-onnx libraries unless
+`SHERPA_ONNX_LIB_DIR` points to an existing installation.
+
+```bash
+(
+  set -e
+  cargo build --locked --package claurst --features sensevoice
+  dir="$HOME/.local/share/claurst/sensevoice"
+  mkdir -p "$dir"
+  base=https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07
+  for file in model.int8.onnx tokens.txt; do
+    curl -fL "$base/$file" -o "$dir/$file"
+  done
+)
+```
+
+Launch the local build from `src-rust` in each new session.
+
+```bash
+CLAURST_SENSEVOICE_DIR="$HOME/.local/share/claurst/sensevoice" \
+LD_LIBRARY_PATH="$PWD/target/debug${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+./target/debug/claurst
+```
+
+Use `/voice` to turn on dictation. Press **Alt+V** to record and again to
+transcribe. The first utterance loads the model. It detects Mandarin,
+Cantonese, English, Japanese and Korean automatically. Review the draft
+before sending it to your chat provider.
+
+**Set `CLAURST_SENSEVOICE_DIR` each time you launch for local dictation.**
+While set, audio stays on your machine and setup errors stop transcription.
+Leaving it unset uses the usual Whisper-compatible endpoint, even in this build.
+
 ## First run
 
 ```bash

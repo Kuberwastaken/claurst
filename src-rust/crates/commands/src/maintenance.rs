@@ -20,7 +20,9 @@ impl SlashCommand for VoiceCommand {
         "Usage: /voice [on|off|status]\n\n\
          Enables or disables voice input (push-to-talk).\n\
          Setting is persisted to ~/.claurst/ui-settings.json.\n\n\
-         Transcription is performed via a Whisper-compatible API.\n\
+         For offline dictation, build with --features sensevoice and set\n\
+         CLAURST_SENSEVOICE_DIR to the folder with model.int8.onnx and tokens.txt.\n\
+         Leave it unset to use a Whisper-compatible API.\n\
          Set one of these env vars for the API key:\n\
            OPENAI_API_KEY   — OpenAI Whisper (default endpoint)\n\
            ANTHROPIC_API_KEY — used as a fallback key\n\n\
@@ -30,12 +32,15 @@ impl SlashCommand for VoiceCommand {
          On Linux, ALSA must be set up: sudo apt install libasound2-dev\n\
          Check available devices with: arecord -l\n\n\
          Controls:\n\
-           Alt+V — start recording; Alt+V or Esc — stop and transcribe"
+           Alt+V to start, Alt+V again to transcribe, Esc to cancel"
     }
 
     async fn execute(&self, args: &str, _ctx: &mut CommandContext) -> CommandResult {
         let current = load_ui_settings();
         let currently_enabled = current.voice_enabled.unwrap_or(false);
+        let local = std::env::var_os("CLAURST_SENSEVOICE_DIR").is_some();
+        const LOCAL_HINT: &str = "Local SenseVoice selected (requires --features sensevoice). \
+                                  No speech API key or remote fallback.";
 
         let enable = match args.trim() {
             "on" | "enable" | "enabled" | "true" | "1" => true,
@@ -43,6 +48,9 @@ impl SlashCommand for VoiceCommand {
             "" => !currently_enabled, // toggle
             "status" => {
                 let state = if currently_enabled { "enabled" } else { "disabled" };
+                if local {
+                    return CommandResult::Message(format!("Voice mode: {state}\n{LOCAL_HINT}"));
+                }
                 let endpoint = std::env::var("WHISPER_ENDPOINT_URL")
                     .unwrap_or_else(|_| "https://api.openai.com/v1/audio/transcriptions (default)".to_string());
                 let key_source = if std::env::var("OPENAI_API_KEY").is_ok() {
@@ -69,6 +77,11 @@ impl SlashCommand for VoiceCommand {
 
         match mutate_ui_settings(|s| s.voice_enabled = Some(enable)) {
             Ok(_) => {
+                if enable && local {
+                    return CommandResult::Message(format!(
+                        "Voice enabled for next startup.\n{LOCAL_HINT}"
+                    ));
+                }
                 if enable {
                     let endpoint = std::env::var("WHISPER_ENDPOINT_URL")
                         .unwrap_or_else(|_| "OpenAI Whisper (default)".to_string());
@@ -83,7 +96,7 @@ impl SlashCommand for VoiceCommand {
                     };
                     CommandResult::Message(format!(
                         "Voice recording activated.\n\
-                         Press Alt+V to start recording; Alt+V or Esc to stop and transcribe.\n\
+                         Press Alt+V to start, Alt+V again to transcribe, Esc to cancel.\n\
                          Endpoint: {}{}",
                         endpoint, key_hint
                     ))

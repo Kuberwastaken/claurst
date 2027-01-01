@@ -585,7 +585,7 @@ Toggle vim mode in the prompt for this session; `/vim on` and `/vim off` set it 
 
 ### /voice
 
-Toggle voice input. When on, `Alt+V` starts recording and `Alt+V` again stops and transcribes into the prompt. Transcription uses a Whisper-compatible API: `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` as a fallback key), and `WHISPER_ENDPOINT_URL` to use a local server. `/voice` toggles voice mode for this session; `/voice on|off` only save the startup state (effective next start); `/voice status` shows it. `CLAURST_VOICE_ENABLED=1` also enables it at startup. There is no text-to-speech.
+Toggle voice input. When on, `Alt+V` starts recording and `Alt+V` again stops and transcribes into the prompt. For [offline dictation](../README.md#offline-dictation-with-sensevoice), build with `--features sensevoice` and set `CLAURST_SENSEVOICE_DIR`. With this variable unset, transcription uses a Whisper-compatible API with `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` as a fallback key), and `WHISPER_ENDPOINT_URL` to use a local server. `/voice` toggles voice mode for this session; `/voice on|off` only save the startup state (effective next start); `/voice status` shows it. `CLAURST_VOICE_ENABLED=1` also enables it at startup. There is no text-to-speech.
 
 ```
 /voice

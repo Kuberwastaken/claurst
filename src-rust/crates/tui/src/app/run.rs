@@ -626,13 +626,15 @@ impl App {
                         }
                         self.prompt_input.paste(&text);
                         self.refresh_prompt_input();
-                        self.status_message =
-                            Some(format!("Transcribed: {}", &text[..text.len().min(60)]));
+                        self.status_message = Some(format!("Transcribed: {text:.60}"));
+                    } else {
+                        self.status_message = Some("No speech detected.".to_string());
                     }
                     // Clear the channel once we have the result.
                     self.voice_event_rx = None;
                 }
                 VoiceEvent::Error(msg) => {
+                    self.status_message = None;
                     self.voice_recording = false;
                     self.voice_event_rx = None;
                     self.push_notification(
@@ -701,4 +703,94 @@ impl App {
         self.status_message = Some("No previous errors found.".to_string());
     }
 
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+    use claurst_core::{config::Config, cost::CostTracker, voice::VoiceEvent};
+
+    #[test]
+    fn silent_or_failed_dictation_leaves_the_draft_alone() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.set_prompt_text("draft".into());
+        for (event, status) in [
+            (
+                VoiceEvent::TranscriptReady(String::new()),
+                Some("No speech detected."),
+            ),
+            (VoiceEvent::Error("Missing model".into()), None),
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            app.voice_event_rx = Some(rx);
+            tx.try_send(VoiceEvent::RecordingStopped).unwrap();
+            tx.try_send(event).unwrap();
+            app.poll_voice_events();
+            assert_eq!(app.prompt_input.text, "draft");
+            assert_eq!(app.status_message.as_deref(), status);
+            assert!(app.voice_event_rx.is_none());
+            assert!(!app.pending_auto_submit);
+        }
+    }
+
+    #[test]
+    fn dictation_keeps_the_full_draft_with_a_multilingual_preview() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.set_prompt_text("draft".into());
+        let text = format!("A{}", "中".repeat(65));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        app.voice_event_rx = Some(rx);
+        tx.try_send(VoiceEvent::TranscriptReady(text.clone()))
+            .unwrap();
+        app.poll_voice_events();
+        assert_eq!(app.prompt_input.expanded_text(), format!("draft {text}"));
+        assert_eq!(
+            app.status_message,
+            Some(format!("Transcribed: A{}", "中".repeat(59)))
+        );
+        assert!(app.voice_event_rx.is_none());
+        assert!(!app.pending_auto_submit);
+    }
+
+    #[tokio::test]
+    async fn starting_again_keeps_the_pending_transcript() {
+        use claurst_core::voice::VoiceRecorder;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::{Arc, Mutex};
+
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::NONE] {
+            let mut app = App::new(Config::default(), CostTracker::new());
+            // The disabled recorder lets us exercise key dispatch without a microphone.
+            let recorder = VoiceRecorder::new(Default::default());
+            app.voice_recorder = Some(Arc::new(Mutex::new(recorder)));
+            app.set_prompt_text("draft".into());
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            app.voice_event_rx = Some(rx);
+            app.voice_recording = true;
+            let toggle = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+            let start = KeyEvent::new(KeyCode::Char('v'), modifiers);
+
+            assert!(!app.handle_key_event(toggle));
+            assert!(!app.voice_recording);
+            assert!(!app.handle_key_event(start));
+            assert!(!app.voice_recording);
+            tx.send(VoiceEvent::RecordingStopped).await.unwrap();
+            app.poll_voice_events();
+            app.handle_paste_data(" edit".into());
+
+            tx.send(VoiceEvent::TranscriptReady("first".into()))
+                .await
+                .unwrap();
+            drop(tx);
+            assert!(!app.handle_key_event(start));
+            assert!(!app.voice_recording);
+            app.poll_voice_events();
+            assert_eq!(app.prompt_input.text, "draft edit first");
+            assert!(!app.pending_auto_submit);
+            assert!(app.voice_event_rx.is_none());
+
+            assert!(!app.handle_key_event(start));
+            assert!(app.voice_recording);
+        }
+    }
 }

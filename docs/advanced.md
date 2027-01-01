@@ -497,7 +497,7 @@ The bones (species, rarity, stats, eyes, hat, shiny) are never stored and are al
 /voice
 ```
 
-Experimental voice input using the device microphone. When voice mode is on, press Alt+V to record; Esc cancels a recording. The audio is transcribed through a Whisper-compatible API: OpenAI's transcription endpoint with `OPENAI_API_KEY` by default, or the server at `WHISPER_ENDPOINT_URL` (for example a local whisper.cpp).
+Experimental voice input using the device microphone. When voice mode is on, press Alt+V to record; Esc cancels a recording. For [on-device transcription](../README.md#offline-dictation-with-sensevoice), build with `--features sensevoice` and set `CLAURST_SENSEVOICE_DIR`. With this variable unset, audio goes to a Whisper-compatible API, OpenAI's transcription endpoint with `OPENAI_API_KEY` by default, or the server at `WHISPER_ENDPOINT_URL` (for example a local whisper.cpp).
 
 `/voice` toggles voice mode for this session; `/voice on|off` only save the startup state (effective next start); `/voice status` shows it. `CLAURST_VOICE_ENABLED=1` starts with voice mode on.
 

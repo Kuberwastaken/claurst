@@ -1,10 +1,13 @@
 //! Voice input: availability checks, hold-to-talk recording, and speech-to-text
-//! transcription via the OpenAI Whisper-compatible API.
+//! transcription via a Whisper-compatible API or optional local SenseVoice.
 //!
 //! # Feature flag
 //! Audio capture via `cpal` is gated behind the `voice` feature.  When the
 //! feature is disabled the recorder still compiles but `start_recording` returns
 //! an error immediately rather than attempting hardware access.
+
+#[cfg(feature = "voice")]
+mod sensevoice;
 
 use crate::oauth::OAuthTokens;
 use serde::{Deserialize, Serialize};
@@ -176,8 +179,7 @@ pub enum VoiceEvent {
 // Recorder
 // ---------------------------------------------------------------------------
 
-/// Hold-to-talk voice recorder that captures microphone audio and sends it to
-/// a Whisper-compatible speech-to-text API.
+/// Hold-to-talk voice recorder with local or remote transcription.
 pub struct VoiceRecorder {
     is_enabled: bool,
     is_recording: Arc<AtomicBool>,
@@ -324,6 +326,14 @@ async fn record_and_transcribe(
         let _ = event_tx.send(VoiceEvent::RecordingStopped).await;
 
         if samples.is_empty() {
+            let _ = event_tx.send(VoiceEvent::TranscriptReady(String::new())).await;
+            return Ok(());
+        }
+
+        // An explicit local selection must never fall through to a network request.
+        let model_dir = std::env::var_os("CLAURST_SENSEVOICE_DIR").map(std::path::PathBuf::from);
+        if let Some(text) = sensevoice::transcribe(model_dir.as_deref(), &samples, sample_rate)? {
+            let _ = event_tx.send(VoiceEvent::TranscriptReady(text)).await;
             return Ok(());
         }
 

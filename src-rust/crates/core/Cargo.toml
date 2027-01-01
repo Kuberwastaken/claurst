@@ -8,6 +8,7 @@ edition.workspace = true
 # Without this feature the VoiceRecorder compiles but start_recording()
 # returns an error instead of accessing hardware.
 voice = ["dep:cpal"]
+sensevoice = ["voice", "dep:sherpa-onnx"]
 
 # Experimental/feature-flagged capabilities
 default = ["ultraplan"]
@@ -105,6 +106,7 @@ fslock = { workspace = true }
 llm-prices = "1.8.0"
 # Optional: real audio capture for voice input (gated behind the `voice` feature)
 cpal = { version = "0.15", optional = true }
+sherpa-onnx = { version = "2.0.4", optional = true, default-features = false, features = ["shared"] }
 
 # Kills a timed-out hook's process group (hooks.rs).
 [target.'cfg(unix)'.dependencies]
